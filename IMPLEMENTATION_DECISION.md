@@ -233,3 +233,10 @@
 - **Why:** Export never reads Gemini accounts or cookies and removes Gemini provider records from the shared config. Older backups skip Gemini files and provider records; restore retains existing local Gemini provider settings and leaves its files untouched. Existing secure atomic writes, validation and rollback remain shared across Windows and macOS.
 - **Revert if:** The user explicitly requests portable Gemini Web backup support again.
 
+### [2026-11-06 03:40] Clean launcher cancellation on macOS
+- **Context:** Clicking "Cancel" or pressing Escape in the launcher on macOS caused an unhandled TouchBar KVO exception (`_NSTouchBarFinderObservation`) during animated window teardown.
+- **Options:** A keep ViewportCommand::Close and let window teardown race / B App::cancel() saves settings and exits cleanly via std::process::exit(0), plus disable TouchBar customization
+- **Chosen:** B (confidence ~98%)
+- **Why:** The sole intent of "Cancel" or Escape in the launcher CLI is to abort and return immediately to the terminal; saving state and exiting directly avoids AppKit display-cycle teardown crashes.
+- **Revert if:** The launcher is embedded inside another persistent window rather than running as a standalone launcher process.
+
