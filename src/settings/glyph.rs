@@ -20,6 +20,7 @@ pub(super) enum Glyph {
     ChatGpt,
     Ollama,
     GeminiWeb,
+    Kiro,
     Link,
     Plus,
     Terminal,
@@ -130,6 +131,17 @@ pub(super) fn paint(pt: &egui::Painter, c: Pos2, glyph: Glyph, color: Color32) {
         }
         Glyph::GeminiWeb => {
             poly(&[(0.0, -7.5), (2.0, -2.0), (7.5, 0.0), (2.0, 2.0), (0.0, 7.5), (-2.0, 2.0), (-7.5, 0.0), (-2.0, -2.0)]);
+        }
+        Glyph::Kiro => {
+            // Kiro's ghost: a dome over a wavy hem, two eyes.
+            let mut pts: Vec<(f32, f32)> = (0..=12).map(|i| {
+                let a = std::f32::consts::PI * (1.0 + i as f32 / 12.0);
+                (a.cos() * 6.0, -1.0 + a.sin() * 6.0)
+            }).collect();
+            pts.extend([(6.0, 7.0), (3.0, 5.0), (0.0, 7.0), (-3.0, 5.0), (-6.0, 7.0)]);
+            poly(&pts);
+            pt.circle_filled(at(-2.2, -1.5), 1.1, color);
+            pt.circle_filled(at(2.2, -1.5), 1.1, color);
         }
         Glyph::Link => {
             pt.circle_stroke(c, 7.0, s);

@@ -14,7 +14,7 @@ mod remote;
 mod gateway;
 mod backup;
 
-use providers::{antigravity, chatgpt, gemini_web, ollama, Provider, AG_NAME, GEMINI_WEB_NAME, GPT_NAME, OLLAMA_NAME};
+use providers::{antigravity, chatgpt, gemini_web, kiro, ollama, Provider, AG_NAME, GEMINI_WEB_NAME, GPT_NAME, KIRO_NAME, OLLAMA_NAME};
 use providers::claude::fetch_claude_models;
 use providers::endpoint::fetch_models;
 
@@ -314,6 +314,7 @@ fn from_raw(raw: serde_json::Value) -> Config {
     builtin_chatgpt(&mut cfg);
     builtin_ollama(&mut cfg);
     builtin_gemini_web(&mut cfg);
+    builtin_kiro(&mut cfg);
     drop_muse(&mut cfg);
     // The ChatGPT mode, once decided (see `Provider::gpt_legacy`), is kept: later changes of accounts cannot flip it.
     if let Some(g) = cfg.providers.iter_mut().find(|p| p.chatgpt) {
@@ -385,7 +386,7 @@ fn check_rename(providers: &[Provider], i: usize, name: &str) -> Result<String, 
     let name = name.trim();
     if name.is_empty() {
         Err("Give it a name.".into())
-    } else if [AG_NAME, GPT_NAME, OLLAMA_NAME, GEMINI_WEB_NAME].iter().any(|b| name.eq_ignore_ascii_case(b)) || name.eq_ignore_ascii_case(providers::label(GPT_NAME)) {
+    } else if [AG_NAME, GPT_NAME, OLLAMA_NAME, GEMINI_WEB_NAME, KIRO_NAME].iter().any(|b| name.eq_ignore_ascii_case(b)) || name.eq_ignore_ascii_case(providers::label(GPT_NAME)) {
         Err("That is a built-in provider's name.".into())
     } else if providers.iter().enumerate().any(|(n, p)| n != i && p.name.eq_ignore_ascii_case(name)) {
         Err("Another provider already has that name.".into())
@@ -535,6 +536,30 @@ fn builtin_gemini_web(cfg: &mut Config) {
     }
     cfg.providers = rest;
     cfg.providers.insert(3.min(cfg.providers.len()), gw);
+}
+
+/// Kiro is a built-in provider: exactly one, fifth in the list (after Gemini Web). An endpoint a user had named "Kiro"
+/// is renamed (its tiers follow).
+fn builtin_kiro(cfg: &mut Config) {
+    for p in cfg.providers.iter_mut().filter(|p| !p.kiro && p.name == KIRO_NAME) {
+        let to = format!("{KIRO_NAME} endpoint");
+        rename_routes(&mut cfg.tiers, KIRO_NAME, &to);
+        p.name = to;
+    }
+    let main = cfg.providers.iter().position(|p| p.kiro);
+    let mut k = main.map_or_else(|| Provider { name: KIRO_NAME.into(), kiro: true, ..Default::default() }, |i| cfg.providers.remove(i));
+    let old = std::mem::replace(&mut k.name, KIRO_NAME.into());
+    rename_routes(&mut cfg.tiers, &old, KIRO_NAME);
+    let mut rest = Vec::new();
+    for p in std::mem::take(&mut cfg.providers) {
+        if p.kiro {
+            rename_routes(&mut cfg.tiers, &p.name, KIRO_NAME);
+            continue;
+        }
+        rest.push(p);
+    }
+    cfg.providers = rest;
+    cfg.providers.insert(4.min(cfg.providers.len()), k);
 }
 
 /// The retired MuseAI built-in is dropped from old configs; tiers still naming it report the provider gone.
@@ -1140,6 +1165,7 @@ impl App {
                         None
                     }
                 }
+                _ if p.kiro => (p.key.trim().is_empty() && !kiro::cli_db().is_file()).then(|| (format!("“{name}” needs Kiro CLI signed in (`kiro-cli login`) or a Kiro API key."), true)),
                 _ if !p.antigravity && !p.chatgpt && !p.gemini_web && (p.url.trim().is_empty() || p.key.trim().is_empty()) => Some((format!("“{name}” needs a URL and a key."), true)),
                 _ => None,
             }
@@ -1835,6 +1861,11 @@ fn target(provider: &str, model: &str, providers: &[Provider], claude_models: &[
         _ if p.ollama => (!p.key.trim().is_empty()).then(|| (proxy::Upstream::Ollama { url: p.url.clone(), key: p.key.trim().to_string() }, model)),
         _ if p.is_opencode() => (!p.url.trim().is_empty()).then(|| (proxy::Upstream::OpenAi { name: p.name.clone(), url: p.url.clone(), key: String::new(), free: true, egress: Some(p.opencode_egress.clone()) }, model)),
         _ if p.gemini_web => Some((proxy::Upstream::GeminiWeb, model)),
+        // Kiro's ids carry dots (`claude-sonnet-4.6`) and are sent as listed.
+        _ if p.kiro => {
+            let meta = p.kiro_models.iter().find(|m| m.id == model).cloned();
+            Some((proxy::Upstream::Kiro { key: p.key.trim().to_string(), meta }, model))
+        }
         _ if p.url.trim().is_empty() || p.key.trim().is_empty() => None,
         _ if p.openai => Some((proxy::Upstream::OpenAi { name: p.name.clone(), url: p.url.clone(), key: p.key.trim().to_string(), free: false, egress: None }, model)),
         _ => Some((proxy::Upstream::Endpoint { name: p.name.clone(), url: p.url.clone(), key: p.key.trim().to_string() }, model)),
@@ -2464,6 +2495,35 @@ mod tests {
         let gw = cfg.providers[3].clone();
         let t = target(GEMINI_WEB_NAME, "gemini-4-argon", std::slice::from_ref(&gw), &claude, 0, "");
         assert_eq!(t.map(|(u, m)| (format!("{u:?}"), m)), Some(("Gemini Web".into(), "gemini-4-argon".into())));
+    }
+
+    #[test]
+    fn kiro_is_one_builtin_provider_after_gemini_web_and_routes_with_its_model_facts() {
+        let mut cfg = Config {
+            providers: vec![endpoint("OR"), Provider { name: KIRO_NAME.into(), url: "u".into(), key: "k".into(), ..Default::default() }],
+            tiers: [route(KIRO_NAME, "m", ""), Route::default(), Route::default(), Route::default()],
+            ..Default::default()
+        };
+        builtin_antigravity(&mut cfg);
+        builtin_chatgpt(&mut cfg);
+        builtin_ollama(&mut cfg);
+        builtin_gemini_web(&mut cfg);
+        builtin_kiro(&mut cfg);
+        builtin_kiro(&mut cfg);
+        let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, [AG_NAME, GPT_NAME, OLLAMA_NAME, GEMINI_WEB_NAME, KIRO_NAME, "OR", "Kiro endpoint"], "one Kiro, fifth; a user's own \"Kiro\" endpoint is renamed");
+        assert_eq!(cfg.tiers[0].provider, "Kiro endpoint", "tiers follow the rename");
+        assert!(check_rename(&cfg.providers, 5, "kiro").is_err(), "a built-in's name");
+
+        let mut k = cfg.providers[4].clone();
+        k.kiro_models = vec![kiro::KiroModel { id: "claude-sonnet-4.6".into(), max_input: 1_000_000, ..Default::default() }];
+        let claude: Vec<String> = Vec::new();
+        let (up, model) = target(KIRO_NAME, "claude-sonnet-4.6", std::slice::from_ref(&k), &claude, 0, "").unwrap();
+        assert_eq!((format!("{up:?}"), model.as_str()), ("Kiro".into(), "claude-sonnet-4.6"), "ids keep their dots; Debug never shows a key");
+        assert!(matches!(up, proxy::Upstream::Kiro { meta: Some(m), .. } if m.max_input == 1_000_000));
+        let (up, _) = target(KIRO_NAME, "auto", &[Provider { key: " ksk_1 ".into(), ..k.clone() }], &claude, 0, "").unwrap();
+        assert!(matches!(up, proxy::Upstream::Kiro { key, meta: None } if key == "ksk_1"), "an unlisted model goes without facts");
+        assert!(target(KIRO_NAME, "auto", &[Provider { disabled: true, ..k }], &claude, 0, "").is_none());
     }
 
     #[test]

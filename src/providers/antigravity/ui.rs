@@ -83,7 +83,7 @@ pub(crate) fn page(ed: &mut ProvidersEditor, ui: &mut egui::Ui, cfg: &mut Config
                     let (a, ctx) = (acc.clone(), ui.ctx().clone());
                     std::thread::spawn(move || {
                         let _ = tx.send(plan_of(&a));
-                        crate::usage::refresh(false, true, false, false, false);
+                        crate::usage::refresh(false, true, false, false, false, false);
                         ctx.request_repaint();
                     });
                     ed.checking.insert(acc.email.clone(), rx);

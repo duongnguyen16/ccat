@@ -7,7 +7,7 @@ mod glyph;
 mod insights;
 pub(crate) mod providers;
 
-use crate::providers::{antigravity, chatgpt, claude, endpoint, gemini_web, ollama, Kind};
+use crate::providers::{antigravity, chatgpt, claude, endpoint, gemini_web, kiro, ollama, Kind};
 use crate::{pal, popup_frame, remote, switch, usage, Config, Disk, TierEditor};
 use glyph::Glyph;
 use eframe::egui::{self, vec2, Align, Align2, FontId, Key, Layout, RichText, Sense, Stroke, TextEdit};
@@ -53,6 +53,7 @@ enum Page {
     ChatGpt,
     Ollama,
     GeminiWeb,
+    Kiro,
     OpenCode(usize),
     /// A custom endpoint: its index in `Config::providers`.
     Endpoint(usize),
@@ -106,6 +107,7 @@ fn items(cfg: &Config) -> Vec<Item> {
         (Kind::ChatGpt, Page::ChatGpt, Glyph::ChatGpt),
         (Kind::Ollama, Page::Ollama, Glyph::Ollama),
         (Kind::GeminiWeb, Page::GeminiWeb, Glyph::GeminiWeb),
+        (Kind::Kiro, Page::Kiro, Glyph::Kiro),
     ] {
         if let Some(p) = cfg.providers.iter().find(|p| p.kind() == kind) {
             v.push(provider(page, crate::providers::label(&p.name), glyph, p.disabled));
@@ -709,6 +711,7 @@ impl Settings {
                 Page::ChatGpt => chatgpt::page(&mut self.providers, ui, &mut self.cfg, &self.feed),
                 Page::Ollama => ollama::page(&mut self.providers, ui, &mut self.cfg, &self.feed),
                 Page::GeminiWeb => gemini_web::page(&mut self.providers, ui, &mut self.cfg, &self.feed),
+                Page::Kiro => kiro::page(&mut self.providers, ui, &mut self.cfg, &self.feed),
                 Page::OpenCode(i) => {
                     if self.cfg.providers.get(i).is_some_and(|p| p.is_opencode()) {
                         endpoint::page(&mut self.providers, ui, &mut self.cfg, &self.feed, i);
@@ -764,7 +767,7 @@ impl Settings {
                 }
             });
         }
-        g.setting(ui, "Never fall back to a paid API key", "A tier's fallbacks that are custom Anthropic-compatible endpoints (a paid API key) are skipped; a tier's own first choice still runs. Subscription plans (Claude, Antigravity, ChatGPT), Ollama and OpenCode Free stay eligible. Routed sessions only.", |ui| {
+        g.setting(ui, "Never fall back to a paid API key", "A tier's fallbacks that are custom Anthropic-compatible endpoints (a paid API key) are skipped; a tier's own first choice still runs. Subscription plans (Claude, Antigravity, ChatGPT, Kiro), Ollama and OpenCode Free stay eligible. Routed sessions only.", |ui| {
             switch(ui, &mut self.cfg.no_paid_fallback, "");
         });
         g.setting(ui, "Compact earlier on non-Claude models", "A tier shown to Claude Code under a Claude name gets that model's context window, often 1M, so sessions grow huge and slow before compacting. ccat asks Claude Code to compact at this size instead. Applies to the next launch; the whole session uses it.", |ui| {
@@ -950,7 +953,7 @@ impl Settings {
         providers::note(ui, "Warning: unencrypted backup contains API keys and OAuth tokens; keep private.", p.danger);
         ui.add_space(10.0);
 
-        paragraph(ui, "Scope", "Includes Antigravity, ChatGPT/Codex, Ollama and other non-web providers, named routing profiles, preferences, and cloud machines. Gemini Web accounts, cookies and provider settings are excluded and left untouched on restore, including imports from older backups. Also excludes Claude CLI login, environment secrets, browser profiles, and runtime logs or caches.");
+        paragraph(ui, "Scope", "Includes Antigravity, ChatGPT/Codex, Ollama, a Kiro API key and other non-web providers, named routing profiles, preferences, and cloud machines. Gemini Web accounts, cookies and provider settings are excluded and left untouched on restore, including imports from older backups. Also excludes Claude CLI and Kiro CLI logins, environment secrets, browser profiles, and runtime logs or caches.");
         paragraph(ui, "Sessions", "Close other ccat sessions before restoring; relaunch sessions afterward.");
 
         if let Some(path) = self.pending_import.clone() {
@@ -1282,14 +1285,15 @@ mod tests {
         assert!(filter(&all, "zzz").is_empty());
         let names: Vec<&str> = all.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(names[..11], ["Models & tiers", "Routing", "Gateway", "Token saving", "Display", "Backup & restore", "About", "Cloud machines", "Dashboard", "Analytics", "History"]);
-        assert_eq!(names[11..], ["Claude", "Antigravity", "Codex", "Ollama", "Gemini Web", "OpenCode Free", "OpenRouter", "Add endpoint"], "Claude, the built-ins, then endpoints by name");
+        assert_eq!(names[11..], ["Claude", "Antigravity", "Codex", "Ollama", "Gemini Web", "Kiro", "OpenCode Free", "OpenRouter", "Add endpoint"], "Claude, the built-ins, then endpoints by name");
         assert_eq!((Page::parse("codex", &cfg), Page::parse("ChatGPT", &cfg)), (Some(Page::ChatGpt), Some(Page::ChatGpt)), "the old page name still opens it");
         assert_eq!(Page::parse("models", &cfg), Some(Page::Models), "the first word of a label is enough");
         assert_eq!(Page::parse("backup", &cfg), Some(Page::Backup));
         assert_eq!(Page::parse("backup & restore", &cfg), Some(Page::Backup));
         assert_eq!((Page::parse("analytics", &cfg), Page::parse("History", &cfg)), (Some(Page::Analytics), Some(Page::History)));
         assert_eq!(Page::parse("dashboard", &cfg), Some(Page::Dashboard), "--ccat-settings dashboard");
-        assert_eq!(Page::parse("openrouter", &cfg), Some(Page::Endpoint(4)));
+        assert_eq!(Page::parse("openrouter", &cfg), Some(Page::Endpoint(5)), "after the five built-ins");
+        assert_eq!(Page::parse("kiro", &cfg), Some(Page::Kiro));
         assert_eq!(Page::parse("add", &cfg), None);
     }
 

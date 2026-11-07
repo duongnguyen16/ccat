@@ -113,6 +113,10 @@ fn allowed(name: &str) -> bool {
     if let Some(n) = name.strip_prefix("chatgpt/") {
         return safe_name(n) && n.ends_with(".json");
     }
+    // Kiro sign-ins ccat made (AWS Builder ID, Identity Center, API keys, imports): one file per account.
+    if let Some(n) = name.strip_prefix("kiro/") {
+        return safe_name(n) && n.ends_with(".json");
+    }
     false
 }
 
@@ -165,7 +169,7 @@ fn collect(root: &Path) -> Result<Backup, String> {
     .into_iter()
     .map(String::from)
     .collect();
-    for folder in ["profiles", "chatgpt"] {
+    for folder in ["profiles", "chatgpt", "kiro"] {
         let dir = target(root, folder)?;
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,

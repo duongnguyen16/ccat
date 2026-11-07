@@ -146,7 +146,7 @@ fn strip_billing(body: &mut Value) -> bool {
 }
 
 /// The request body for an official or endpoint route: the tier's real model, and no thinking blocks another
-/// provider signed (Antigravity's `ag:` and ChatGPT's `oa:` tags, or none at all): Anthropic rejects a signature it didn't make.
+/// provider signed (Antigravity's `ag:`, ChatGPT's `oa:` and Kiro's `kr:` tags, or none at all): Anthropic rejects a signature it didn't make.
 /// When neither applies the original bytes go on untouched, so the request is exactly what Claude Code sent (key order,
 /// number formatting, escapes); only a rewrite re-serializes `body` (which keeps its key order).
 /// ponytail: an assistant turn that was nothing but such thinking would be left empty; Claude Code always follows
@@ -155,7 +155,12 @@ pub(crate) fn upstream_body(body: &Value, raw: &[u8], model: &str, endpoint: boo
     if body.is_null() {
         return Vec::new();
     }
-    let keeps = |b: &Value| b["type"] != "thinking" || b["signature"].as_str().is_some_and(|s| !s.is_empty() && !s.starts_with("ag:") && !s.starts_with("oa:"));
+    // Kiro's `kr:` thinking signatures and GPT reasoning (`redacted_thinking` data) are Kiro's alone too.
+    let keeps = |b: &Value| match b["type"].as_str() {
+        Some("thinking") => b["signature"].as_str().is_some_and(|s| !s.is_empty() && !s.starts_with("ag:") && !s.starts_with("oa:") && !s.starts_with("kr:")),
+        Some("redacted_thinking") => !b["data"].as_str().is_some_and(|d| d.starts_with("kr:")),
+        _ => true,
+    };
     let blocks = || body["messages"].as_array().into_iter().flatten().filter_map(|m| m["content"].as_array()).flatten();
     let clean = body["model"] == model && blocks().all(keeps);
     // The official route forwards Claude Code's exact bytes: no copy of the body unless it must be rewritten.

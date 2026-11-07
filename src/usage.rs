@@ -35,7 +35,7 @@ fn reload_all() {
         });
     }
     let _ = crate::save(&cfg, &loaded);
-    refresh(true, true, true, true, true);
+    refresh(true, true, true, true, true, true);
 }
 /// How often the tray refreshes: the reference monitor's cadence, gentle on `/api/oauth/usage`'s rate limit.
 const POLL_SECS: u64 = 180;
@@ -132,6 +132,10 @@ pub struct Usage {
     /// Gemini Web sessions & status.
     pub gemini_web: Source,
     pub gemini_web_on: bool,
+    /// Kiro's credits (Kiro CLI's login); `kiro_plan` is the subscription ("Kiro Free", "Kiro Pro").
+    pub kiro: Source,
+    pub kiro_on: bool,
+    pub kiro_plan: String,
 }
 
 /// The config, read only: the tray runs unseen, so it must never move a file it can't parse aside as `load` does.
@@ -460,6 +464,11 @@ pub fn ollama_active(cfg: &crate::Config) -> bool {
     cfg.providers.iter().any(|p| p.ollama && !p.disabled && !p.key.trim().is_empty())
 }
 
+/// Whether Kiro is on and uses Kiro CLI's login (an API key's credits are not listed).
+pub fn kiro_active(cfg: &crate::Config) -> bool {
+    cfg.providers.iter().any(|p| p.kiro && !p.disabled && p.key.trim().is_empty() && crate::kiro::cli_db().is_file())
+}
+
 /// Whether Gemini Web is enabled in settings.
 pub fn gemini_web_active(cfg: &crate::Config) -> bool {
     cfg.providers.iter().any(|p| p.gemini_web && !p.disabled)
@@ -475,12 +484,12 @@ pub fn refresh_chatgpt() -> Usage {
     let mut u = load_usage();
     (u.chatgpt.fetched, u.chatgpt.not_before) = (0, 0);
     save_usage(&u);
-    refresh(false, false, true, false, false)
+    refresh(false, false, true, false, false, false)
 }
 
 /// Fetches whatever is due (`force` = a reload click: due after `RELOAD_SECS` instead of `POLL_SECS`; a 429's wait
 /// always holds), then saves. Errors stay with their own source.
-pub fn refresh(force_claude: bool, force_ag: bool, force_gpt: bool, force_ollama: bool, force_gw: bool) -> Usage {
+pub fn refresh(force_claude: bool, force_ag: bool, force_gpt: bool, force_ollama: bool, force_gw: bool, force_kiro: bool) -> Usage {
     let cfg = read_config();
     let accounts: Vec<antigravity::Account> = cfg.providers.iter().filter(|p| p.antigravity).flat_map(|p| p.accounts.clone()).collect();
     let mut u = load_usage();
@@ -547,6 +556,16 @@ pub fn refresh(force_claude: bool, force_ag: bool, force_gpt: bool, force_ollama
         u.gemini_web.bars = bars;
         u.gemini_web.error = err;
     }
+    u.kiro_on = kiro_active(&cfg);
+    if !u.kiro_on {
+        (u.kiro, u.kiro_plan) = (Source::default(), String::new());
+    } else if due(&u.kiro, force_kiro, t) {
+        u.kiro.fetched = t;
+        match crate::kiro::fetch_usage("") {
+            Ok((plan, bars)) => (u.kiro_plan, u.kiro.bars, u.kiro.error) = (plan, bars, String::new()),
+            Err(e) => u.kiro.error = e,
+        }
+    }
     save_usage(&u);
     u
 }
@@ -568,10 +587,11 @@ pub enum Src {
     Antigravity,
     Ollama,
     GeminiWeb,
+    Kiro,
 }
 
 impl Src {
-    pub const ALL: [Src; 5] = [Src::Claude, Src::ChatGpt, Src::Antigravity, Src::Ollama, Src::GeminiWeb];
+    pub const ALL: [Src; 6] = [Src::Claude, Src::ChatGpt, Src::Antigravity, Src::Ollama, Src::GeminiWeb, Src::Kiro];
 
     /// What the user sees (the stored `name` stays "ChatGPT").
     fn label(self) -> &'static str {
@@ -585,6 +605,7 @@ impl Src {
             Src::Antigravity => "Antigravity",
             Src::Ollama => "Ollama",
             Src::GeminiWeb => "Gemini Web",
+            Src::Kiro => "Kiro",
         }
     }
 }
@@ -606,8 +627,8 @@ fn ordered(saved: &[String]) -> Vec<Src> {
 }
 
 /// Which sources the applied tiers route to, primary or fallback (endpoints have no usage source).
-fn uses(cfg: &crate::Config) -> [bool; 5] {
-    let mut on = [false; 5];
+fn uses(cfg: &crate::Config) -> [bool; 6] {
+    let mut on = [false; 6];
     for r in &cfg.tiers {
         for name in std::iter::once(&r.provider).chain(r.fallbacks.iter().map(|f| &f.provider)) {
             match cfg.providers.iter().find(|p| p.name == *name) {
@@ -616,6 +637,7 @@ fn uses(cfg: &crate::Config) -> [bool; 5] {
                 Some(p) if p.antigravity => on[2] = true,
                 Some(p) if p.ollama => on[3] = true,
                 Some(p) if p.gemini_web => on[4] = true,
+                Some(p) if p.kiro => on[5] = true,
                 _ => {}
             }
         }
@@ -625,7 +647,7 @@ fn uses(cfg: &crate::Config) -> [bool; 5] {
 
 /// The sources to show, in the saved order: those set up (`avail`, indexed like `Src::ALL`), narrowed to the
 /// profile's when following it, unless that would leave nothing.
-fn shown(cfg: &crate::Config, mode: crate::ViewMode, avail: [bool; 5]) -> Vec<Src> {
+fn shown(cfg: &crate::Config, mode: crate::ViewMode, avail: [bool; 6]) -> Vec<Src> {
     let mine = uses(cfg);
     let pick = |follow: bool| -> Vec<Src> { ordered(&cfg.source_order).into_iter().filter(|s| avail[*s as usize] && (!follow || mine[*s as usize])).collect() };
     let v = pick(mode == crate::ViewMode::Follow);
@@ -647,6 +669,7 @@ pub fn icon_dials(u: &Usage, shown: &[Src], ag: &[Bar]) -> Vec<Dial> {
             Src::ChatGpt => dial(&u.chatgpt),
             Src::Ollama => dial(&u.ollama),
             Src::GeminiWeb => dial(&u.gemini_web),
+            Src::Kiro => dial(&u.kiro),
             // Antigravity: within a row the plan with the most room (any of them serves those models), across model
             // groups the fullest (each group is different models)
             Src::Antigravity => {
@@ -784,6 +807,7 @@ pub fn tooltip(u: &Usage, shown: &[Src], ag: &[Bar]) -> String {
             Src::Antigravity => &ag_src,
             Src::Ollama => &u.ollama,
             Src::GeminiWeb => &u.gemini_web,
+            Src::Kiro => &u.kiro,
         };
         lines.push(if src.error.is_empty() { format!("{} {}", s.label(), short(&src.bars)) } else { format!("{}: see window", s.label()) });
     }
@@ -1003,7 +1027,7 @@ mod macos {
         let cfg = read_config();
         let accounts: Vec<antigravity::Account> = cfg.providers.iter().filter(|p| p.antigravity).flat_map(|p| p.accounts.clone()).collect();
         let ag = ag_view(&u, &accounts, &cfg.usage_view, &cfg.ag_group);
-        let src = shown(&cfg, cfg.tray_mode, [claude_set_up(), u.chatgpt_on && (!u.chatgpt.bars.is_empty() || !u.chatgpt.error.is_empty() || u.chatgpt.fetched == 0), !ag.is_empty(), ollama_active(&cfg), gemini_web_active(&cfg)]);
+        let src = shown(&cfg, cfg.tray_mode, [claude_set_up(), u.chatgpt_on && (!u.chatgpt.bars.is_empty() || !u.chatgpt.error.is_empty() || u.chatgpt.fetched == 0), !ag.is_empty(), ollama_active(&cfg), gemini_web_active(&cfg), kiro_active(&cfg)]);
 
         let size = 36u32;
         let pixels = icon_pixels(size, &icon_dials(&u, &src, &ag), false, now());
@@ -1057,7 +1081,7 @@ mod macos {
 
         crate::gateway::spawn();
         std::thread::spawn(|| loop {
-            refresh(false, false, false, false, false);
+            refresh(false, false, false, false, false, false);
             std::thread::sleep(Duration::from_secs(15));
         });
 
@@ -1276,7 +1300,7 @@ mod win {
 /// `POLL_SECS`, so a route held at a usage limit is put back when it resets. Sources fetched lately are skipped.
 pub fn spawn_refresher() {
     std::thread::spawn(|| loop {
-        refresh(false, false, false, false, false);
+        refresh(false, false, false, false, false, false);
         std::thread::sleep(std::time::Duration::from_secs(POLL_SECS));
     });
 }
@@ -1355,7 +1379,7 @@ pub fn run_tray() {
     crate::gateway::spawn();
     // Fetching happens off the message loop, so the tray stays responsive; results arrive through usage.json.
     std::thread::spawn(|| loop {
-        refresh(false, false, false, false, false);
+        refresh(false, false, false, false, false, false);
         std::thread::sleep(Duration::from_secs(15));
     });
 
@@ -1364,7 +1388,7 @@ pub fn run_tray() {
         let accounts: Vec<antigravity::Account> = cfg.providers.iter().filter(|p| p.antigravity).flat_map(|p| p.accounts.clone()).collect();
         let ag = ag_view(u, &accounts, &cfg.usage_view, &cfg.ag_group);
         // ChatGPT in Official mode answers with no numbers (see `fetch_chatgpt`): nothing to show a dial for.
-        let src = shown(&cfg, cfg.tray_mode, [claude_set_up(), u.chatgpt_on && (!u.chatgpt.bars.is_empty() || !u.chatgpt.error.is_empty() || u.chatgpt.fetched == 0), !ag.is_empty(), ollama_active(&cfg), gemini_web_active(&cfg)]);
+        let src = shown(&cfg, cfg.tray_mode, [claude_set_up(), u.chatgpt_on && (!u.chatgpt.bars.is_empty() || !u.chatgpt.error.is_empty() || u.chatgpt.fetched == 0), !ag.is_empty(), ollama_active(&cfg), gemini_web_active(&cfg), kiro_active(&cfg)]);
         let size = win::icon_size();
         let icon = Icon::from_rgba(icon_pixels(size, &icon_dials(u, &src, &ag), win::light_taskbar(), now()), size, size).ok();
         (icon, tooltip(u, &src, &ag))
@@ -1614,6 +1638,9 @@ fn sections(cfg: &crate::Config, u: &Usage, claude: bool) -> Vec<Section> {
     }
     if ollama_active(cfg) && (!u.ollama.bars.is_empty() || !u.ollama.error.is_empty()) {
         out.push(Section { src: Src::Ollama, title: "Ollama", which: 3, bars: u.ollama.bars.clone(), errors: [u.ollama.error.clone()].into_iter().filter(|e| !e.is_empty()).collect(), stale: !u.ollama.error.is_empty() });
+    }
+    if kiro_active(cfg) && (!u.kiro.bars.is_empty() || !u.kiro.error.is_empty()) {
+        out.push(Section { src: Src::Kiro, title: "Kiro", which: 5, bars: u.kiro.bars.clone(), errors: [u.kiro.error.clone()].into_iter().filter(|e| !e.is_empty()).collect(), stale: !u.kiro.error.is_empty() });
     }
     if gemini_web_active(cfg) && (!u.gemini_web.bars.is_empty() || !u.gemini_web.error.is_empty()) {
         out.push(Section { src: Src::GeminiWeb, title: "Gemini Web", which: 4, bars: u.gemini_web.bars.clone(), errors: [u.gemini_web.error.clone()].into_iter().filter(|e| !e.is_empty()).collect(), stale: !u.gemini_web.error.is_empty() });
@@ -2839,7 +2866,7 @@ fn orange_badge(ui: &mut egui::Ui, text: &str) -> egui::Response {
     resp
 }
 
-/// `refresh` on its own thread (`which`: 0 Claude, 1 Antigravity, 2 ChatGPT, 3 Ollama, 4 Gemini Web forces that source, else
+/// `refresh` on its own thread (`which`: 0 Claude, 1 Antigravity, 2 ChatGPT, 3 Ollama, 4 Gemini Web, 5 Kiro forces that source, else
 /// only what is due), `busy` up while it runs (already up: nothing starts); repaints `ctx` after.
 fn spawn_refresh(which: usize, busy: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, ctx: &egui::Context) {
     if busy.as_ref().is_some_and(|f| f.swap(true, std::sync::atomic::Ordering::SeqCst)) {
@@ -2847,7 +2874,7 @@ fn spawn_refresh(which: usize, busy: Option<std::sync::Arc<std::sync::atomic::At
     }
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        refresh(which == 0, which == 1, which == 2, which == 3, which == 4);
+        refresh(which == 0, which == 1, which == 2, which == 3, which == 4, which == 5);
         if let Some(f) = busy {
             f.store(false, std::sync::atomic::Ordering::SeqCst);
         }
@@ -2930,6 +2957,7 @@ impl Popup {
                 1 => accounts.iter().filter_map(|a| self.usage.antigravity.get(&a.email)).map(|x| x.fetched).max().unwrap_or(0),
                 2 => self.usage.chatgpt.fetched,
                 3 => self.usage.ollama.fetched,
+                5 => self.usage.kiro.fetched,
                 _ => 0,
             })
             .collect();
@@ -2966,6 +2994,7 @@ impl Popup {
                         let plan = match s.which {
                             0 => &self.usage.plan,
                             2 => &self.usage.chatgpt_plan,
+                            5 => &self.usage.kiro_plan,
                             _ => "",
                         };
                         if !plan.is_empty() {
@@ -3547,7 +3576,7 @@ mod tests {
         assert!(ollama_active(&cfg_enabled));
         let s_enabled = sections(&cfg_enabled, &stale_u, false);
         assert!(s_enabled.iter().any(|s| s.src == Src::Ollama), "enabled key should show Ollama");
-        let tray_avail_enabled = shown(&cfg_enabled, cfg_enabled.tray_mode, [false, false, false, ollama_active(&cfg_enabled), false]);
+        let tray_avail_enabled = shown(&cfg_enabled, cfg_enabled.tray_mode, [false, false, false, ollama_active(&cfg_enabled), false, false]);
         assert!(tray_avail_enabled.contains(&Src::Ollama));
 
         // 2. Disabled provider with non-empty key and stale cache -> hidden
@@ -3561,7 +3590,7 @@ mod tests {
         assert!(!ollama_active(&cfg_disabled));
         let s_disabled = sections(&cfg_disabled, &stale_u, false);
         assert!(!s_disabled.iter().any(|s| s.src == Src::Ollama), "disabled provider must hide Ollama even with stale cache");
-        let tray_avail_disabled = shown(&cfg_disabled, cfg_disabled.tray_mode, [false, false, false, ollama_active(&cfg_disabled), false]);
+        let tray_avail_disabled = shown(&cfg_disabled, cfg_disabled.tray_mode, [false, false, false, ollama_active(&cfg_disabled), false, false]);
         assert!(!tray_avail_disabled.contains(&Src::Ollama));
 
         // 3. Enabled but empty or whitespace key with stale cache -> hidden
@@ -3788,8 +3817,8 @@ mod tests {
     #[test]
     fn sources_follow_saved_order_and_the_profile() {
         let names = |v: Vec<Src>| v.iter().map(|s| s.name()).collect::<Vec<_>>();
-        assert_eq!(names(ordered(&["Antigravity".into(), "bogus".into(), "Claude".into()])), ["Antigravity", "Claude", "ChatGPT", "Ollama", "Gemini Web"]);
-        assert_eq!(names(ordered(&[])), ["Claude", "ChatGPT", "Antigravity", "Ollama", "Gemini Web"]);
+        assert_eq!(names(ordered(&["Antigravity".into(), "bogus".into(), "Claude".into()])), ["Antigravity", "Claude", "ChatGPT", "Ollama", "Gemini Web", "Kiro"]);
+        assert_eq!(names(ordered(&[])), ["Claude", "ChatGPT", "Antigravity", "Ollama", "Gemini Web", "Kiro"]);
         let gpt = crate::Provider { name: "ChatGPT".into(), chatgpt: true, ..Default::default() };
         let ag = crate::Provider { name: "Antigravity".into(), antigravity: true, ..Default::default() };
         let mut cfg = crate::Config { providers: vec![gpt, ag], ..Default::default() };
@@ -3798,11 +3827,11 @@ mod tests {
         cfg.tiers[1].fallbacks = vec![crate::Fallback { provider: "Antigravity".into(), model: String::new() }];
         cfg.tiers[2].provider = "some-endpoint".into();
         cfg.tiers[3].provider = "some-endpoint".into();
-        assert_eq!(uses(&cfg), [false, true, true, false, false], "primaries and fallbacks count; endpoints and unused official don't");
-        let all = [true; 5];
-        assert_eq!(names(shown(&cfg, crate::ViewMode::All, all)), ["Claude", "ChatGPT", "Antigravity", "Ollama", "Gemini Web"]);
+        assert_eq!(uses(&cfg), [false, true, true, false, false, false], "primaries and fallbacks count; endpoints and unused official don't");
+        let all = [true; 6];
+        assert_eq!(names(shown(&cfg, crate::ViewMode::All, all)), ["Claude", "ChatGPT", "Antigravity", "Ollama", "Gemini Web", "Kiro"]);
         assert_eq!(names(shown(&cfg, crate::ViewMode::Follow, all)), ["ChatGPT", "Antigravity"]);
-        assert_eq!(names(shown(&cfg, crate::ViewMode::Follow, [true, false, false, false, false])), ["Claude"], "nothing left: back to all");
+        assert_eq!(names(shown(&cfg, crate::ViewMode::Follow, [true, false, false, false, false, false])), ["Claude"], "nothing left: back to all");
         cfg.tiers[3].provider = String::new();
         assert_eq!(names(shown(&cfg, crate::ViewMode::Follow, all)), ["Claude", "ChatGPT", "Antigravity"], "official Claude counts");
     }

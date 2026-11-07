@@ -122,6 +122,7 @@ fn hop(u: &Upstream, model: &str) -> crate::live::Hop {
         Upstream::ChatGPT => crate::providers::GPT_NAME.into(),
         Upstream::Ollama { .. } => crate::providers::OLLAMA_NAME.into(),
         Upstream::GeminiWeb { .. } => crate::providers::GEMINI_WEB_NAME.into(),
+        Upstream::Kiro { .. } => crate::providers::KIRO_NAME.into(),
     };
     crate::live::Hop { provider, model: model.to_string() }
 }
@@ -158,6 +159,9 @@ pub enum Upstream {
     Ollama { url: String, key: String },
     /// Native in-process Google Gemini Web provider (no bridge URL or external server).
     GeminiWeb,
+    /// The Kiro plan: Anthropic Messages translated to Kiro's `GenerateAssistantResponse`. `key` is a Kiro API key ("" =
+    /// Kiro CLI's login); `meta` what the catalog says of the route's model.
+    Kiro { key: String, meta: Option<crate::providers::kiro::KiroModel> },
 }
 
 /// Names the provider and never the key, so a route can be logged.
@@ -170,6 +174,7 @@ impl std::fmt::Debug for Upstream {
             Upstream::ChatGPT => "ChatGPT",
             Upstream::Ollama { .. } => "Ollama",
             Upstream::GeminiWeb { .. } => "Gemini Web",
+            Upstream::Kiro { .. } => "Kiro",
         })
     }
 }
@@ -541,6 +546,11 @@ fn run(s: &mut TcpStream, ctx: &Ctx, req: &Req, body: &Value, asked: &str, up: &
             respond(s, 200, &json!({ "input_tokens": ctx.estimate("gemini", body) }), "");
             Ok(())
         }
+        Upstream::Kiro { .. } if !counted => {
+            respond(s, 200, &json!({ "input_tokens": ctx.estimate("kiro", body) }), "");
+            Ok(())
+        }
+        Upstream::Kiro { key, meta } => crate::providers::kiro::proxy::kiro_messages(s, ctx, req, body, asked, model, key, meta.as_ref(), tier, may_fail),
         Upstream::GeminiWeb => {
             let cancel = AtomicBool::new(false);
             ctx.gemini_pool.proxy_messages(s, &ctx.sigs, body, asked, model, &cancel)
@@ -2263,6 +2273,112 @@ Content-Length: {}
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Against your real Kiro plan (Kiro CLI's login on this machine): the catalog, credits, a streamed answer with
+    /// thinking, a tool round trip, count_tokens, Kiro's web search, then Claude Code itself running a Bash tool and
+    /// WebSearch through the proxy. `CCAT_KIRO_MODEL` picks the model (default claude-haiku-5.5, the cheapest Claude).
+    /// Spends a few credits. `cargo test --bin ccat -- --ignored live_kiro --nocapture`
+    #[test]
+    #[ignore = "uses your Kiro CLI login and spends Kiro credits"]
+    fn live_kiro_protocol_and_claude_code() {
+        use crate::providers::kiro;
+        let id = std::env::var("CCAT_KIRO_MODEL").unwrap_or_else(|_| "claude-haiku-5.5".into());
+        let models = kiro::list_models("").expect("Kiro catalog (is Kiro CLI signed in?)");
+        println!("catalog: {}", models.iter().map(|m| format!("{} x{} {}k", m.id, m.rate, m.max_input / 1000)).collect::<Vec<_>>().join(", "));
+        let meta = models.iter().find(|m| m.id == id).cloned().unwrap_or_else(|| panic!("{id} is not in your catalog"));
+        let (plan, bars) = kiro::fetch_usage("").expect("credits");
+        println!("plan {plan}: {}", bars.iter().map(|b| format!("{} {}", b.label, b.part)).collect::<Vec<_>>().join("; "));
+        let up = Upstream::Kiro { key: String::new(), meta: Some(meta.clone()) };
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect();
+        let routes = ["opus", "sonnet", "haiku", "fable"].into_iter().map(|t| Route { tier: t, names: names(&[]), upstream: up.clone(), model: id.clone(), fallbacks: Vec::new() }).collect();
+        let proxy = serve_pool(Pool::fake("http://127.0.0.1:1", &["a"]), routes, PathBuf::new()).unwrap();
+
+        // 1. Streamed text with thinking.
+        let think = json!({ "model": "claude-sonnet-4-6", "max_tokens": 4096, "stream": true, "thinking": { "type": "adaptive" }, "output_config": { "effort": "high" },
+            "system": "Be terse.", "messages": [{ "role": "user", "content": "A bat and a ball cost $1.10; the bat costs $1.00 more than the ball. Reason carefully: what does the ball cost?" }] });
+        let (status, body) = post(&proxy, &proxy.token, &think);
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("0.05") && body.contains("message_stop"), "{body}");
+        println!("1. streamed: thinking block {}, usage line {}", body.contains("\"type\":\"thinking\""), body.lines().find(|l| l.contains("message_delta")).unwrap_or(""));
+
+        // 2. A tool round trip (non-streaming), with a schema as Claude Code writes them.
+        let tools = json!([{ "name": "get_weather", "description": "Weather for a city", "input_schema": { "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+            "additionalProperties": false, "properties": { "city": { "type": "string" }, "days": { "type": "integer", "minimum": 1, "default": 1 } }, "required": ["city"] } }]);
+        let mut call = json!({ "model": "claude-sonnet-4-6", "max_tokens": 2048, "stream": false, "tools": tools,
+            "messages": [{ "role": "user", "content": "Weather in Paris for 2 days? Use the tool." }] });
+        let (status, body) = post(&proxy, &proxy.token, &call);
+        assert_eq!(status, 200, "{body}");
+        let msg: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(msg["stop_reason"], "tool_use", "{body}");
+        let tool_use = msg["content"].as_array().unwrap().iter().find(|b| b["type"] == "tool_use").unwrap().clone();
+        assert_eq!(tool_use["name"], "get_weather");
+        call["messages"].as_array_mut().unwrap().extend([
+            json!({ "role": "assistant", "content": msg["content"] }),
+            json!({ "role": "user", "content": [{ "type": "tool_result", "tool_use_id": tool_use["id"], "content": "Paris: sunny 21C, then rain 15C." }] }),
+        ]);
+        let (status, body) = post(&proxy, &proxy.token, &call);
+        assert_eq!(status, 200, "{body}");
+        let msg: Value = serde_json::from_str(&body).unwrap();
+        let text: String = msg["content"].as_array().unwrap().iter().filter_map(|b| b["text"].as_str()).collect();
+        assert!(text.contains("21"), "{body}");
+        println!("2. tool round trip: {} → {:?}", tool_use["input"], text.chars().take(80).collect::<String>());
+
+        // 2b. An image (a red 24x24 PNG).
+        let red = "iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAIAAABvFaqvAAAAIElEQVR4nGP4z8BAFUQdU0YNGjVo1KBRg0YNGjWIIgQABMo93z5bbNQAAAAASUVORK5CYII=";
+        let img = json!({ "model": "claude-sonnet-4-6", "max_tokens": 512, "stream": false, "messages": [{ "role": "user", "content": [
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": red } }, { "type": "text", "text": "What single color fills this image? One word." }] }] });
+        let (status, body) = post(&proxy, &proxy.token, &img);
+        assert_eq!(status, 200, "{body}");
+        println!("2b. image: {}", serde_json::from_str::<Value>(&body).unwrap()["content"].as_array().unwrap().iter().filter_map(|b| b["text"].as_str()).collect::<String>());
+        assert!(body.to_lowercase().contains("red"), "{body}");
+
+        // 3. count_tokens (an estimate, calibrated by the answers above).
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let mut res = agent.post(format!("{}/v1/messages/count_tokens", proxy.url)).header("authorization", format!("Bearer {}", proxy.token)).send(call.to_string()).unwrap();
+        println!("3. count_tokens: {}", res.body_mut().read_to_string().unwrap());
+
+        // 4. Kiro's web search, as Claude Code's WebSearch asks for it.
+        let search = json!({ "model": "claude-sonnet-4-6", "stream": false, "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 8 }],
+            "messages": [{ "role": "user", "content": "Perform a web search for the query: latest Rust stable release" }] });
+        let (status, body) = post(&proxy, &proxy.token, &search);
+        assert_eq!(status, 200, "{body}");
+        let msg: Value = serde_json::from_str(&body).unwrap();
+        let hits = msg["content"][1]["content"].as_array().map_or(0, Vec::len);
+        assert!(hits > 0, "{body}");
+        println!("4. web search: {hits} results, first {}", msg["content"][1]["content"][0]["url"]);
+
+        // 5. Claude Code itself, as ccat launches it: a Bash tool call and WebSearch, through the proxy.
+        let dir = std::env::temp_dir().join(format!("ccat-kiro-e2e-{}", common::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |prompt: &str, tools: &str| {
+            let cmd = |program: &str| {
+                let mut c = std::process::Command::new(program);
+                for (k, _) in std::env::vars_os() {
+                    let k = k.to_string_lossy().to_ascii_uppercase();
+                    if k.starts_with("CLAUDE") || k.starts_with("ANTHROPIC") {
+                        c.env_remove(&k);
+                    }
+                }
+                c.current_dir(&dir)
+                    .args(["-p", prompt, "--no-session-persistence", "--model", "claude-sonnet-4-6", "--setting-sources", "project", "--allowedTools", tools])
+                    .args(std::env::var("CCAT_KIRO_CC_VERBOSE").map_or(vec![], |_| vec!["--output-format", "stream-json", "--verbose"]))
+                    .env("ANTHROPIC_BASE_URL", &proxy.url)
+                    .env("ANTHROPIC_AUTH_TOKEN", &proxy.token)
+                    .env("ANTHROPIC_CUSTOM_HEADERS", format!("x-ccat-token: {}", proxy.token))
+                    .env_remove("ANTHROPIC_API_KEY");
+                c
+            };
+            let out = cmd("claude").output().or_else(|_| cmd("claude.cmd").output()).expect("claude on PATH");
+            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+        };
+        let out = run("Run the shell command `echo kiro-ccat-ok` with your Bash tool, then reply with exactly what it printed and nothing else.", "Bash");
+        println!("5a. Claude Code + Bash: {}", out.trim());
+        assert!(out.contains("kiro-ccat-ok"), "{out}");
+        let out = run("Use WebSearch to find the latest stable Rust version. Reply with the version number and one source URL.", "WebSearch");
+        println!("5b. Claude Code + WebSearch: {}", out.trim());
+        assert!(out.contains("http"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ollama_proxy_end_to_end() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2308,6 +2424,93 @@ HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
         assert!(sent["options"].get("num_ctx").is_none() && sent.get("keep_alive").is_none(), "cloud models keep their own context");
         assert_eq!(sent["messages"][0]["role"], "user");
         assert_eq!(sent["messages"][0]["content"], "hi");
+    }
+
+    /// What reached a fake Kiro: path, headers and JSON body, per request.
+    type KiroSeen = Arc<Mutex<Vec<(String, Vec<(String, String)>, Value)>>>;
+
+    /// A fake Kiro (`runtime` and its `/mcp`): answers in turn from `answers` (status, content type, body).
+    fn fake_kiro(answers: Vec<(u16, &'static str, Vec<u8>)>) -> (String, KiroSeen) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen: KiroSeen = Arc::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (mut s, (status, kind, body)) in listener.incoming().flatten().zip(answers) {
+                let req = read_request(&s).unwrap();
+                log.lock().unwrap().push((req.path.clone(), req.headers.clone(), serde_json::from_slice(&req.body).unwrap_or_default()));
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(&body);
+            }
+        });
+        (url, seen)
+    }
+
+    #[test]
+    fn kiro_proxy_end_to_end_streams_retries_and_searches() {
+        use crate::providers::kiro::{self, wire::encode, KiroModel};
+        let _fake = FAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let events: Vec<u8> = [
+            ("reasoningContentEvent", json!({ "text": "Think." })),
+            ("reasoningContentEvent", json!({ "signature": "SIG" })),
+            ("assistantResponseEvent", json!({ "content": "Hello from Kiro" })),
+            ("metadataEvent", json!({ "stopReason": "END_TURN" })),
+            ("contextUsageEvent", json!({ "contextUsagePercentage": 1.5 })),
+            ("meteringEvent", json!({ "usage": 0.01 })),
+        ].iter().flat_map(|(k, p)| encode("event", k, p)).collect();
+        let mcp = json!({ "error": null, "id": "1", "jsonrpc": "2.0", "result": { "content": [{ "type": "text", "text": json!({ "results": [
+            { "title": "Rust 1.100", "url": "https://blog.rust-lang.org/1.100", "snippet": "Rust 1.100 is out." },
+            { "title": "Spam", "url": "https://spam.example/x", "snippet": "no" }] }).to_string() }] } });
+        let (url, seen) = fake_kiro(vec![
+            // A throttle first: retried once by the provider itself, unseen by Claude Code.
+            (429, "application/json", br#"{"__type":"ThrottlingException","message":"slow down"}"#.to_vec()),
+            (200, "application/vnd.amazon.eventstream", events),
+            (200, "application/json", mcp.to_string().into_bytes()),
+        ]);
+        *kiro::FAKE_HOST.lock().unwrap() = Some(url);
+        let meta = KiroModel { id: "claude-sonnet-4.6".into(), max_input: 1_000_000, max_output: 64_000, effort_key: "output_config".into(),
+            efforts: ["low", "medium", "high", "max"].map(String::from).to_vec(), thinking: vec!["adaptive".into()], max_tokens: true, caching: true, ..Default::default() };
+        let routes = vec![route("sonnet", &["claude-sonnet-5-5"], Upstream::Kiro { key: "ksk_test".into(), meta: Some(meta) }, "claude-sonnet-4.6")];
+        let proxy = serve_pool(Pool::fake("http://127.0.0.1:1", &["a"]), routes, PathBuf::new()).unwrap();
+        let req = json!({ "model": "claude-sonnet-5-5", "max_tokens": 32000, "stream": true, "thinking": { "type": "adaptive" }, "output_config": { "effort": "xhigh" },
+                          "system": "You are Claude Code.", "messages": [{ "role": "user", "content": "hi" }] });
+        let (status, body) = post(&proxy, &proxy.token, &req);
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("Hello from Kiro") && body.contains("\"signature\":\"kr:SIG\"") && body.contains("message_stop"), "{body}");
+        assert!(body.contains("\"input_tokens\":15000"), "1.5% of a 1M window: {body}");
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "one retry after the throttle");
+            let (path, headers, sent) = &seen[1];
+            let h = |k: &str| headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
+            assert_eq!(path, "/");
+            assert_eq!((h("x-amz-target"), h("tokentype"), h("authorization")), (Some("AmazonCodeWhispererStreamingService.GenerateAssistantResponse"), Some("API_KEY"), Some("Bearer ksk_test")));
+            assert!(h("user-agent").is_some_and(|ua| ua.starts_with("ccat/")), "ccat says who it is");
+            assert_eq!(sent["conversationState"]["currentMessage"]["userInputMessage"]["modelId"], "claude-sonnet-4.6");
+            assert_eq!(sent["additionalModelRequestFields"], json!({ "output_config": { "effort": "max" }, "thinking": { "type": "adaptive", "display": "summarized" }, "max_tokens": 32000 }));
+            assert!(sent.get("profileArn").is_none(), "an API key has no profile");
+        }
+        // Claude Code's WebSearch sub-request runs on Kiro's hosted web search; blocked domains are dropped.
+        let search = json!({ "model": "claude-sonnet-5-5", "stream": false, "tools": [{ "type": "web_search_20250305", "name": "web_search", "blocked_domains": ["spam.example"] }],
+                             "messages": [{ "role": "user", "content": "Perform a web search for the query: rust 1.100" }] });
+        let (status, body) = post(&proxy, &proxy.token, &search);
+        assert_eq!(status, 200, "{body}");
+        let msg: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(msg["content"][0]["type"], "server_tool_use");
+        assert_eq!(msg["content"][1]["content"].as_array().unwrap().len(), 1, "{body}");
+        assert!(msg["content"][2]["text"].as_str().unwrap().contains("Rust 1.100 is out."));
+        let seen = seen.lock().unwrap();
+        assert_eq!((seen[2].0.as_str(), seen[2].2["params"]["arguments"]["query"].as_str()), ("/mcp", Some("rust 1.100")));
+        *kiro::FAKE_HOST.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn kiro_reasoning_never_reaches_anthropic() {
+        let body = json!({ "model": "claude-x", "messages": [{ "role": "assistant", "content": [
+            { "type": "thinking", "thinking": "a", "signature": "kr:SIG" }, { "type": "redacted_thinking", "data": "kr:QkxPQg==" },
+            { "type": "redacted_thinking", "data": "anthropic-own" }, { "type": "text", "text": "hi" }] }] });
+        let out: Value = serde_json::from_slice(&upstream_body(&body, body.to_string().as_bytes(), "claude-x", false)).unwrap();
+        assert_eq!(out["messages"][0]["content"], json!([{ "type": "redacted_thinking", "data": "anthropic-own" }, { "type": "text", "text": "hi" }]));
     }
 
     #[test]

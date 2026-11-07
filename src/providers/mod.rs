@@ -6,6 +6,7 @@ pub(crate) mod chatgpt;
 pub(crate) mod claude;
 pub(crate) mod endpoint;
 pub(crate) mod gemini_web;
+pub(crate) mod kiro;
 pub(crate) mod ollama;
 pub(crate) mod openai;
 pub(crate) mod opencode;
@@ -24,6 +25,8 @@ pub(crate) fn label(name: &str) -> &str {
 pub const OLLAMA_NAME: &str = "Ollama";
 /// The built-in Gemini Web provider's fixed name.
 pub const GEMINI_WEB_NAME: &str = "Gemini Web";
+/// The built-in Kiro provider's fixed name.
+pub const KIRO_NAME: &str = "Kiro";
 
 /// The kind of provider a route runs on. Official Claude is not a `Provider` record: it is a route with an empty
 /// provider name (`proxy::Upstream::Official`), so `Provider::kind` never answers `Claude`.
@@ -36,6 +39,7 @@ pub(crate) enum Kind {
     Ollama,
     OpenCode,
     GeminiWeb,
+    Kiro,
     Endpoint,
 }
 
@@ -63,6 +67,10 @@ pub(crate) struct Provider {
     pub(crate) ollama: bool,
     /// Served through the local Argon / Gemini Web bridge (`/claude/v1`).
     pub(crate) gemini_web: bool,
+    /// Served through the local proxy on the Kiro plan (Kiro CLI's login, or a Kiro API key in `key`).
+    pub(crate) kiro: bool,
+    /// What the last model fetch learned of each Kiro model; `models` holds just the ids.
+    pub(crate) kiro_models: Vec<kiro::KiroModel>,
     /// An endpoint that speaks OpenAI Chat Completions (`url` is its versioned base) instead of Anthropic Messages.
     pub(crate) openai: bool,
     /// Anonymous OpenCode Free proxy, not a regular keyed endpoint.
@@ -103,6 +111,8 @@ impl Provider {
             Kind::OpenCode
         } else if self.gemini_web {
             Kind::GeminiWeb
+        } else if self.kiro {
+            Kind::Kiro
         } else {
             Kind::Endpoint
         }

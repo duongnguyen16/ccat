@@ -17,7 +17,7 @@ use std::{
 const ROW: f32 = 28.0;
 
 /// A model list: the ids, and (ChatGPT only) what is known of each.
-type Fetched = Result<(Vec<String>, Vec<chatgpt::ChatgptModel>), String>;
+type Fetched = Result<(Vec<String>, Vec<chatgpt::ChatgptModel>, Vec<crate::kiro::KiroModel>), String>;
 
 /// A sign-in running in the background (the browser round-trip).
 pub(crate) struct LoginJob<T> {
@@ -61,7 +61,16 @@ fn start_fetch(ctx: &egui::Context, p: &Provider) -> Result<mpsc::Receiver<Fetch
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Ok((crate::providers::gemini_web::default_models(), Vec::new())));
+            let _ = tx.send(Ok((crate::providers::gemini_web::default_models(), Vec::new(), Vec::new())));
+            ctx.request_repaint();
+        });
+        return Ok(rx);
+    }
+    if p.kiro {
+        let (tx, rx) = mpsc::channel();
+        let (ctx, key) = (ctx.clone(), p.key.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::kiro::list_models(&key).map(|m| (m.iter().map(|x| x.id.clone()).collect(), Vec::new(), m)));
             ctx.request_repaint();
         });
         return Ok(rx);
@@ -72,7 +81,7 @@ fn start_fetch(ctx: &egui::Context, p: &Provider) -> Result<mpsc::Receiver<Fetch
         let url = p.url.clone();
         let key = (!p.key.trim().is_empty()).then(|| p.key.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(crate::ollama::list_models(&url, key.as_deref()).map(|ids| (ids, Vec::new())));
+            let _ = tx.send(crate::ollama::list_models(&url, key.as_deref()).map(|ids| (ids, Vec::new(), Vec::new())));
             ctx.request_repaint();
         });
         return Ok(rx);
@@ -83,7 +92,7 @@ fn start_fetch(ctx: &egui::Context, p: &Provider) -> Result<mpsc::Receiver<Fetch
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(chatgpt::list_models(&key, legacy).map(|m| (m.iter().map(|x| x.slug.clone()).collect(), m)));
+            let _ = tx.send(chatgpt::list_models(&key, legacy).map(|m| (m.iter().map(|x| x.slug.clone()).collect(), m, Vec::new())));
             ctx.request_repaint();
         });
         return Ok(rx);
@@ -105,7 +114,7 @@ fn start_fetch(ctx: &egui::Context, p: &Provider) -> Result<mpsc::Receiver<Fetch
             _ if p.openai => crate::providers::openai::fetch_models(&p.url, &p.key),
             _ => fetch_models(&p.url, &p.key),
         }
-        .map(|ids| (ids, Vec::new()));
+        .map(|ids| (ids, Vec::new(), Vec::new()));
         let _ = tx.send(models);
         ctx.request_repaint();
     });
@@ -298,11 +307,14 @@ impl ProvidersEditor {
         });
         for (name, r) in done {
             match (r, cfg.providers.iter_mut().find(|p| p.name == name)) {
-                (Ok((mut models, meta)), Some(p)) => {
+                (Ok((mut models, meta, kiro_meta)), Some(p)) => {
                     if p.free_only && !p.is_opencode() {
                         models.retain(|m| crate::providers::openai::is_free(m));
                     }
                     p.models = models;
+                    if p.kiro {
+                        p.kiro_models = kiro_meta;
+                    }
                     if p.chatgpt {
                         // What the answer leaves out (the official `/models` may carry no names or levels) stays as the last fetch knew it.
                         let old = std::mem::replace(&mut p.chatgpt_models, meta);

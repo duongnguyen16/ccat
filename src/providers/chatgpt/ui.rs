@@ -139,7 +139,7 @@ pub(crate) fn page(ed: &mut ProvidersEditor, ui: &mut egui::Ui, cfg: &mut Config
                     let (tx, rx) = mpsc::channel();
                     let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
-                        crate::usage::refresh(false, false, true, false, false);
+                        crate::usage::refresh(false, false, true, false, false, false);
                         let _ = tx.send(Ok(String::new()));
                         ctx.request_repaint();
                     });
