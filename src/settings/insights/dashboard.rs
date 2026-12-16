@@ -3,6 +3,7 @@
 //! (first bucket, bucket seconds, buckets) and everything else follows (`Win::span`); the series are the popup's own
 //! (`usage::live_series`), so both count the same.
 
+use crate::settings::type_scale as ty;
 use super::*;
 use usage::{Area, XMode};
 
@@ -217,7 +218,7 @@ impl Insights {
                 toolbar(
                     ui,
                     |ui| {
-                        ui.label(RichText::new("Show by").size(13.0).color(p.muted));
+                        ui.label(RichText::new("Show by").size(ty::DETAIL).color(p.muted));
                         ui.add_space(4.0);
                         usage::segmented_lg(ui, &mut d.by, &[(1u8, "Model"), (2, "Provider")]);
                     },
@@ -265,7 +266,7 @@ impl Insights {
         group(ui, |ui, g| {
             g.item(ui, |ui| {
                 let title = format!("{what} by {}{}", if by == 2 { "provider" } else { "model" }, if cumulative { ", running total" } else { "" });
-                ui.label(RichText::new(title).size(14.0).color(p.fg));
+                ui.label(RichText::new(title).size(ty::BODY).color(p.fg));
                 ui.add_space(8.0);
                 usage::area_chart(ui, exact, &area);
             });
@@ -302,13 +303,13 @@ impl Insights {
                     let resp = table_row(ui, &cols, &cells, Some(usage::hue(i, p)), Sense::hover());
                     if is_running(name) {
                         let (_, x1) = spans(resp.rect.width(), &cols)[1];
-                        ui.painter().text(egui::pos2(resp.rect.left() + x1, resp.rect.center().y), Align2::RIGHT_CENTER, "running", FontId::proportional(11.5), p.blue);
+                        ui.painter().text(egui::pos2(resp.rect.left() + x1, resp.rect.center().y), Align2::RIGHT_CENTER, "running", FontId::proportional(ty::CAPTION), p.blue);
                     }
                 }
                 if v.names.len() > LIST {
                     let text = if more { "Show fewer".to_string() } else { format!("Show {} more", v.names.len() - LIST) };
                     ui.add_space(4.0);
-                    if ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.subtle)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if ui.add(egui::Label::new(RichText::new(text).size(ty::CAPTION).color(p.subtle)).sense(Sense::click())).clicked() {
                         more = !more;
                     }
                 }

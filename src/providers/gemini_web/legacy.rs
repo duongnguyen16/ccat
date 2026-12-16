@@ -3,6 +3,8 @@
 //! Dynamically binds to Windows System32 `winsqlite3.dll` via `LoadLibraryExW` + `GetProcAddress`
 //! so no import library, Python runtime, or external SQLite crate is needed.
 
+#![allow(dead_code)]
+
 use super::store::{self, HistoryEntry};
 use std::collections::HashSet;
 use std::path::Path;

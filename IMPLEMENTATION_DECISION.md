@@ -68,6 +68,13 @@
 - **Why:** `/v1/messages` lacks `tool_choice`, deferred tools, hosted web search, cached-token counts and `count_tokens`; the native route has tests and covers them. B would also have touched `proxy::run` while another session edits it.
 - **Revert if:** Ollama's `/v1/messages` gains those features, or `/api/chat` starts lagging behind it for new models.
 
+### [2026-11-08 03:30] Kiro credits UI: display format and toolbar icon dial
+- **Context:** Kiro credits needed a redesigned layout with single rows ("Monthly: < -- > {n}%", "{bonus_name} < -- > {n}%" with normal reset/expire time text), settings to toggle percentage vs {n}/{m} credits, and tray icon representation (inside pie for monthly, outside ring for bonus; big pie when no bonus).
+- **Options:** A: Add `expires: bool` to Bar, update `is_split` so Kiro bars are single full-width rows with configurable {n}% or {n}/{m} credits right-aligned, render big pie in `icon_pixels` when `five` is None / B: Separate Kiro-only widget in usage popup
+- **Chosen:** A (confidence ~90%)
+- **Why:** Fits cleanly into existing Bar and tray icon architecture without duplicating layout primitives; backward compatible with usage.json and preserves single-row styling across both popup and settings.
+- **Revert if:** other providers need different custom unit formats not covered by `part`.
+
 ### [2026-10-31 10:56] Ollama: no num_ctx / keep_alive, effort capped at high, no free Ollama models
 - **Context:** the old 64k `num_ctx` and 30m `keep_alive` were tuned for local models; the Free badge needs a list of free models.
 - **Options:** A: drop both, keep `think` at low/medium/high, mark no Ollama model free / B: keep them, send `max`, hardcode OmniRoute's 2026-09 free list
@@ -109,6 +116,13 @@
 - **Chosen:** 127.0.0.1 only; Claude tiers (and Claude fallbacks) refused with a reason; default = the tier's model id, the tier key (`opus`) always accepted too (confidence ~80%)
 - **Why:** "accept any key" on a LAN address would open the user's plans to the network; the gateway has no Claude Code login to forward; the model id is what an app expects to see in `/v1/models`. Unknown names get a 404 listing the served ones instead of going anywhere.
 - **Revert if:** the user wants other devices to reach it, or an app needs a fixed alias rather than the routed model id.
+
+### [2026-11-08 04:00] Kiro bonus plan pack calculation, enhanced bonus names, and Expired in time text
+- **Context:** Accounts with bonus items showed "Kiro Free" despite possessing high-tier bonus credits (e.g. 4000 credits from kiroween-26). Labels had "Bonus · " prefix or raw slug "kiroween-26", and reset line said "Resets in ...".
+- **Options:** A: Compute packs dynamically from active bonus credits (Free: 0-499, Pro: 500-1999, Pro+: 2000-3999, Pro Max: 4000-6999, Power: 7000+) followed by "*", enhance bonus names (e.g. "kiroween-26" -> "Kiroween 26"), and format time as "Expired in ...", handling both cached usage.json and fresh fetches / B: Keep "Kiro Free" with a separate bonus badge
+- **Chosen:** A (confidence ~95%)
+- **Why:** Directly reflects the actual tier capacity unlocked by the bonus (e.g. "Pro Max*"), presents clean human-friendly bonus names ("Kiroween 26"), and accurately specifies "Expired in ..." for quotas that expire rather than reset.
+- **Revert if:** Kiro introduces distinct official subscription tier names for bonus holders.
 
 ### [2026-11-03 21:43] OpenCode Free is a URL-only special provider
 - **Context:** OpenCode Free was a generic keyed endpoint preset, so clearing the key broke launch and routing and paid-key fallback filtering excluded it.
@@ -240,3 +254,201 @@
 - **Why:** The sole intent of "Cancel" or Escape in the launcher CLI is to abort and return immediately to the terminal; saving state and exiting directly avoids AppKit display-cycle teardown crashes.
 - **Revert if:** The launcher is embedded inside another persistent window rather than running as a standalone launcher process.
 
+
+### [2026-11-10 12:01] Antigravity requests shaped like the agy CLI, Legacy kept as a switch
+- **Context:** User asked for ccat's Antigravity requests to match agy's ("full mimic + an option to move to Legacy"). Captured agy 1.5.3 traffic with mitmproxy as the reference.
+- **Options:** A new default agy shape + per-provider Legacy switch / B agy shape only / C Legacy default, agy opt-in
+- **Chosen:** A (user-selected scope; default = agy, confidence ~85%)
+- **Why:** agy's shape is the one Google ships for the CLI. Legacy (old IDE-era request) stays one click away under Settings → Antigravity and live sessions follow it. Only Read/Write/Edit/shell are renamed to agy's tools; other Claude Code tools keep their names (agy has no equivalent), and Claude Code's system prompt rides inside agy's `<user_rules>`.
+- **Revert if:** agy-shape requests are refused or models misuse the mapped tools; switch the provider to Legacy (or flip the default).
+
+### [2026-11-10 12:01] Unverified parts of the agy shape
+- **Context:** Only Gemini turns were captured from agy.
+- **Options:** A keep IDE behaviour for Claude/GPT routes where unseen / B guess agy's
+- **Chosen:** A (confidence ~85%)
+- **Why:** Claude routes keep `toolConfig: VALIDATED`, the `anthropic-beta` header and user-role function responses; Gemini follows the capture (model-role responses, no toolConfig, thinkingLevel from the model name).
+- **Revert if:** an agy capture of a Claude/GPT-OSS turn shows otherwise.
+
+### [2026-11-18 12:00] Codex usage always via Legacy; Antigravity averages skip disabled accounts
+- **Context:** "Main use" Official/Legacy, "Usages: Codex Legacy only"; session % must ignore disabled Antigravity accounts; GPT 6.2 Sol not served by Codex Legacy.
+- **Options:** A) usage always via `wham/usage` with Codex-client sign-in / B) keep usage tied to the mode
+- **Chosen:** A (confidence ~85%); disabled accounts dropped from the "all" view only (still shown when picked alone); CODEX_VERSION 0.159.0 → 0.170.0 (npm latest) plus a hint to switch to Official when Legacy rejects a model.
+- **Why:** Matches the request literally; the client version gates newer models on the Codex backend.
+- **Revert if:** Usage should vanish again in Official mode, or 0.170.0 makes the backend refuse requests.
+
+### [2026-11-19 12:00] Gateway speaks Ollama's API too
+- **Context:** Apps like JetBrains AI Assistant offer only an "Ollama" provider with an "Instance host"; the gateway had Anthropic and OpenAI dialects only.
+- **Options:** A) add Ollama's native API (`/api/tags`, `/api/show`, `/api/chat`, `/api/generate`, `/api/version`, `/`) to the gateway / B) tell users to use the OpenAI-compatible `/v1` route / C) a second listener on port 11434
+- **Chosen:** A (confidence ~85%), same port and key rules as the other dialects; Ollama requests are turned into Chat Completions, then Anthropic Messages, and answered as Ollama NDJSON (streams by default; tool calls sent whole).
+- **Why:** One listener, one auth model, reuses `to_messages`. The greeting and `/api/version` answer without a key; everything else needs a key, so Ollama clients (which send none) need **Any key** on in Settings → Gateway.
+- **Revert if:** Ollama clients need to work with keys enforced (they cannot send one) or on port 11434 by default.
+
+### [2026-11-21 12:50] Antigravity: per-account model scanning and model-aware routing
+- **Context:** Antigravity accounts on the same subscription tier can now have different models enabled per account; previously `fetchAvailableModels` queried only the first enabled account and routing assumed every enabled account supported every model.
+- **Options:** A) store per-account `models: Vec<String>` on `antigravity::Account` (empty = unscanned fallback), scan all enabled accounts or a single account, filter & prioritize `Pool` routing per `(account, model)`, and add `stream_mcp` for internal MCP image models / B) store a separate global cache file keyed by email / C) reject unscanned accounts until manually scanned
+- **Chosen:** A (confidence ~92%)
+- **Why:** Keeping `models` on `Account` preserves backward compatibility with existing configs (`skip_serializing_if = "Vec::is_empty"`), syncs automatically across settings/proxy/tray/backups, lets unscanned accounts serve as fallback behind known supporters (`!accounts[i].offers(model)` sorts after supporters), and isolates runtime 404/model-403 refusals to `(account, model)` without flagging the account unusable or blocking the whole model family. `Pool::stream_mcp` keeps `mcp::generate_image` (`IMAGE_MODEL`, marked `isInternal` and omitted by `fetchAvailableModels`) working when all accounts are scanned.
+- **Revert if:** Antigravity accounts regularly have hundreds of distinct models making config JSON too large, or `isInternal` models need explicit opt-in per account.
+
+### [2026-11-21 13:15] Antigravity: per-account turned-off models (`disabled_models`)
+- **Context:** Users need to turn off specific models on individual Antigravity accounts without removing the model from the scanned account catalog or affecting other accounts.
+- **Options:** A) store `disabled_models: Vec<String>` on `antigravity::Account` while keeping scanned `models` intact / B) mutate or delete entries directly in `Account::models` / C) store per-account model toggles in a separate sidecar state file
+- **Chosen:** A (confidence ~95%)
+- **Why:** Keeping `disabled_models` separate from `models` preserves the scanned catalog across rescans, tray reloads, and OAuth re-sign-in, remains backward-compatible via `#[serde(default, skip_serializing_if = "Vec::is_empty")]`, propagates automatically through `Config`, backups, `Pool::add` live updates (syncing even when cleared back to `[]` and waking waiting requests), `model_badge` tooltips, `target()`, `App::problem()`, and `Pool` routing/wait calculations, and drives a collapsible per-account model switch list in Settings → Providers → Antigravity.
+- **Revert if:** Per-account preferences need allowlist semantics for future unknown models rather than denylisting specific models.
+
+### [2026-11-21 13:40] Antigravity: grouped effort-linked base models with Codex-style clamping
+- **Context:** Antigravity models encode thinking/reasoning effort in model ID suffixes (`{model}-minimal/-low/-medium/-high/-xhigh/-max`) rather than accepting a generic `output_config.effort` toggle; previously tiers had to pin one fixed suffix.
+- **Options:** A) derive grouped virtual base models (when 2+ effort-suffixed variants exist) in the tier picker while keeping pinned suffixed entries, resolving incoming effort via `Pool::resolve_effort_model` with Codex-style clamping across currently enabled accounts / B) add a global "Link effort" Settings switch rewriting suffixed picks / C) collapse all suffixed models out of the picker
+- **Chosen:** A (confidence ~95%)
+- **Why:** Keeping `Provider::models` as scanned wire IDs and deriving grouped base entries at picker/routing time avoids breaking `config.json`, per-account scanning, or per-account `disabled_models` toggles, lets users choose either effort-linked base models (`effort` tag) or pinned `-high`/`-low` variants per tier/fallback, respects per-account model coverage and runtime denials (re-clamping on 403/404 model refusal), and maps `-minimal`..`-xhigh`/`-max` onto Gemini `thinkingLevel` (`MINIMAL`..`XHIGH`).
+- **Revert if:** Users want `-low`/`-high` suffixes hidden from the picker completely or prefer Kiro-style upward clamping over Codex-style downward-first clamping.
+
+### [2026-11-21 14:35] Proxy: hold offline / lost-internet requests like usage limits (`Failure::network`)
+- **Context:** When the machine loses internet or an upstream is unreachable/timed out, requests previously failed back to Claude Code with HTTP 502 API errors instead of pausing until connectivity returned.
+- **Options:** A) add `Failure::network: bool` for transport/DNS/TLS/timeout/socket errors (`network_fail` / `transport_fail`), preserve 502 for genuine HTTP 502/malformed responses, and hold `f.network` in `waitable()` when "Wait out usage limits" is enabled / B) hold all HTTP 502 statuses indiscriminately
+- **Chosen:** A (confidence ~93%)
+- **Why:** Treating real connectivity/transport failures (`HostNotFound`, `ConnectionFailed`, `Timeout`, `Io`, `Tls`, stream read errors, egress worker `transport error`, and offline OAuth refreshes without penalizing account cooldowns/flags) as waitable while letting genuine upstream HTTP 502 / malformed responses surface immediately avoids endless hangs on broken responses, lets fallbacks still run first via `Fail::takes_failure`, avoids misattributing lost internet as account/plan exhaustion, and retries offline routes with a fast 5 s–30 s backoff instead of the 15 s–300 s quota backoff (until Esc or timeout).
+- **Revert if:** Offline requests should retry on a different cadence or only hold on specific providers.
+
+### [2026-11-21 16:15] Usage race HTML: pure-JS File.slice() SQLite+WAL reader and multi-file merge
+- **Context:** `misc/usage-race.html` needed to support OmniRoute history (alongside multiple ccat `tokens.jsonl` and `pricing.json` files) without touching ccat's Rust codebase or requiring external CDN dependencies. OmniRoute's management APIs fail-close CORS for `file://`, and `storage.sqlite` can exceed 200 MB.
+- **Options:** A) Pure-JS `File.slice()` SQLite B-tree + WAL reader + OmniRoute JSON (`export-json`, `/api/usage/history`, `call_logs`) + multi-file merger / B) Load `sql.js` WASM from CDN / C) Require users to export JSON manually
+- **Chosen:** A (confidence ~92%)
+- **Why:** Works 100% offline on `file://`, avoids loading 200+ MB into WASM memory by reading only `sqlite_schema`, `provider_nodes`, `key_value` (`models_dev_pricing`/`pricing`), `usage_history`, and `daily_usage_summary` pages, pairs optional `-wal` files in any order, subtracts `cache_read + cache_creation` from OmniRoute's cache-inclusive `tokens_input` so tokens are never double-counted, and unifies OmniRoute provider slugs with ccat names.
+- **Revert if:** OmniRoute moves `usage_history` to `WITHOUT ROWID` tables or requires arbitrary SQL queries.
+
+### [2026-11-21 16:20] Usage race HTML: show all active models (no Other bucket) & skip unused days
+- **Context:** Folding entities past rank 8 into "Other" hid early OmniRoute models during July–August behind future ccat models sitting at 0, and multi-week gaps between OmniRoute and ccat froze playback.
+- **Options:** A) Remove `MAX_CATEGORICAL` "Other" folding, render active (`val > 0`) rows lazily, cap legend chips at 12 + `+N more`, and compress unused local calendar days into continuous active segments for spans > 2 days / B) Keep "Other" with a larger cap
+- **Chosen:** A (user-requested; confidence ~95%)
+- **Why:** Keeps every model/provider visible as soon as it has activity without 505 zero-bars or a giant legend, and keeps playback/scrubber motion smooth across multi-month logs with idle gaps.
+- **Revert if:** A user specifically wants long-tail models grouped into "Other" or true wall-clock idle pauses preserved.
+
+### [2026-11-21 20:08] UI, Gateway, Orchestrator, Antigravity `agy` compaction, and standalone Kiro updates
+- **Context:** Batch update dropping cloud machines, fixing Models & Tiers UI (`Icon::Up`/`Icon::Down`, spoofing enabled by default), hardening `-disabled` model handling, improving Gateway & Orchestrator settings, syncing Antigravity `agy` CLI compaction behavior, moving turned-off providers to the bottom of the Settings sidebar, adding a visual scrollable Projects launcher + Settings → Projects customization page, and removing Kiro's dependency on `kiro-cli`.
+- **Options & Chosen:**
+  - **Cloud machines removed (`remote.rs`, `agent.rs`)**: Deleted both modules and Settings UI (`Machines`, `Terminals`, sidebar machine dropdown), while keeping legacy `exclude_web` ignoring of `machines.json`/`agent-token` in `backup.rs` so older backups restore cleanly.
+  - **Spoofing default & Up/Down arrow direction (`main.rs`)**: Inverted `Icon::Up`/`Icon::Down` screen-Y sign so arrows match egui's top-down coordinates; removed the `"Spoofing"` switch card and populated empty `claude_as` in `from_raw` / `TierEditor::rows` / `launch`.
+  - **`-disabled` models (`common.rs`, `antigravity`, `main.rs`, `proxy/mod.rs`, `gateway.rs`, model fetchers)**: Filtered `common::is_disabled_model` out of all UI/catalog lists and refused calls with HTTP 400 in both `proxy` and `gateway`.
+  - **Gateway (`gateway.rs`, `settings/mod.rs`, `main.rs`)**: Added `gateway.profile` (watching `profiles/` changes live in `follow_config`) and per-tier `claude_names: [bool; 4]` with a `Claude` / `Custom` toggle per tier row. Additional official Anthropic Gateway endpoints/headers were researched and withheld pending user sign-off.
+  - **Orchestrator (`orchestrator.rs`, `settings/mod.rs`)**: Embedded `DEFAULT_PROMPT` directly and replaced `prompt_file` with multiline `custom_instructions` appended after the base prompt.
+  - **Antigravity `agy` compaction & rule parity (`agy.rs`, `antigravity/proxy.rs`, `proxy/mod.rs`)**: Cached `last_ag_tools` on `Ctx` to retain tool declarations (with `toolConfig.functionCallingConfig.mode = "NONE"`) on toolless compaction requests for prompt-cache reuse, forwarded compaction/orchestrator `req["system"]` blocks without leaking Claude's harness preamble, wrapped post-compact continuation turns in `<CONTEXT_SUMMARY>`, added `CLAUDE.md` to rule discovery, and checked `%LOCALAPPDATA%\agy\bin\agy.exe` / `~/.local/bin/agy`.
+  - **Kiro standalone multi-account (`kiro/mod.rs`, `kiro/proxy.rs`, `settings/providers.rs`, `usage.rs`)**: Replaced `kiro-cli` shelling with native HTTPS token refreshes (`/refreshToken` desktop social & AWS OIDC `/token` with auto re-register), direct Google/GitHub/Builder ID device flows, SQLite (`data.sqlite3`, Kiro IDE `storage.db`) & `~/.aws/sso/cache` auto-import, manual `aorAAAAAG...`/`ksk_...` import, and multi-account `kiro::Pool` failover.
+  - **Projects list & Settings → Projects (`main.rs`, `settings/mod.rs`, `glyph.rs`)**: Replaced the launcher's 3-way `"Folders"` segmented control with a height-limited scrollable `"Projects"` list (`cwd` pre-selected first, pinned items next, recents below) backed by `Config::projects` customizable on `Page::Projects`.
+- **Revert if:** Any legacy workflow requires `kiro-cli` external refresh or prompt-file-on-disk loading instead of embedded prompt + custom instructions.
+
+### [2026-11-21 21:08] Gateway: official Anthropic API compliance (models lookup, pagination, headers, browser opt-in, OpenAI thinking/effort)
+- **Context:** After reporting Official Anthropic Gateway improvements, the user approved updating the local gateway (`gateway.rs`, `proxy/http.rs`) to better match official Anthropic SDK/API expectations without breaking existing ccat sessions or clients.
+- **Options:** A) Extend `gateway.rs` + `proxy/http.rs` in place with `GET /v1/models/{model_id}`, cursor pagination (`limit`/`after_id`/`before_id`), `capabilities`/`max_input_tokens`/`max_tokens` metadata, `request-id`/`x-request-id`/`request_id`, 429 `anthropic-ratelimit-*` headers, `anthropic-version` validation + default injection, `anthropic-dangerous-direct-browser-access: true` CORS opt-in (blocked unless `!any_key`), and OpenAI `reasoning_effort`/`thinking`/`top_k`/`user` translation / B) Keep separate strict vs compat listeners
+- **Chosen:** A (confidence ~95%)
+- **Why:** Extending the existing handlers keeps all current `/v1/messages`, `/v1/chat/completions`, and Ollama `/api/*` clients working seamlessly, avoids breaking loopback-only authentication (`any_key` still rejects `Origin` unconditionally), guarantees every error/response carries a `req_...` ID for SDK debugging/retries, and requires no Settings schema churn.
+- **Revert if:** Any legacy client rejects extra `request-id`/`capabilities` fields or requires relaxed `anthropic-version` header formatting.
+
+### [2026-11-21 22:04] Antigravity: latency, streaming, prompt-cache affinity, and anti-ban hardening (L1–L7, U1–U3)
+- **Context:** Audited Antigravity across request setup, OAuth refresh, schema cleaning, SSE writing, prompt-cache routing, and system-prompt extraction while enforcing authentic `agy` wire shape so third-party Claude Code harness signatures never leak.
+- **Options:** A) Optimize in place: persistent OAuth/control agents + single-account startup pre-warm + proactive non-blocking refresh (`60s..300s`), cached `agy-build-cache.json`, session-cached `agy::system` and tool schemas + parsed `agy_tools.json`, zero-alloc recursive `hash_value` + in-place `project` mutation, `TCP_NODELAY` + single-buffer `Tx::send` + in-place `Tx::delta`, calibrated `count_tokens` skip, exact-model, output-config-agnostic longest-prefix cache affinity (`Prompt::common_prefix`), Orchestrator slicing + Claude harness sanitization (`extra_agy_system_parts`), two-generation `agy::stamp`, and `run_command`/`TaskOutput` compression / B) Defer background warm or prefix-tree affinity
+- **Chosen:** A (confidence ~95%)
+- **Why:** Eliminates cold TLS/OAuth/binary-scan stalls and redundant per-turn JSON clones/schema passes without altering `agy`'s wire key order or tool schemas, keeps prompt caches warm across `generationConfig`/`toolConfig` changes, subagent forks, and long gateway sessions, prevents Claude Code harness preambles with `"summarize"` from leaking into `agy`, and caps background token pre-warming to the primary account so multi-account OAuth bursts never occur.
+- **Revert if:** Mid-session rule edits (`AGENTS.md`/`GEMINI.md`/`CLAUDE.md`) must take effect immediately without restarting the proxy session.
+
+### [2026-11-22 11:16] Antigravity MCP image generation: universal session availability, `size` tiers, failover, and relative asset paths
+- **Context:** Users want to ask any `ccat` Claude Code session (even when tiers use Claude, OpenRouter, Kiro, or ChatGPT rather than Antigravity text tiers) to generate/edit images via Antigravity and save them directly inside the project codebase as media sources.
+- **Options:** A) Attach inline `--mcp-config` pointing at the local proxy's `/mcp` endpoint whenever any Antigravity account is enabled (`has_ag`), starting an MCP-only proxy without overriding `ANTHROPIC_BASE_URL` on plain all-Claude launches; add `1K`/`2K`/`4K` `size` option, 3-attempt account failover on in-band 429/transient errors, `agy` top-level key order, and workspace-relative forward-slash paths in tool output / B) Only expose `generate_image` when text tiers use Antigravity
+- **Chosen:** A (confidence ~95%)
+- **Why:** Plain all-Claude or third-party routed launches continue talking to their configured LLM provider untouched while gaining `mcp__antigravity__generate_image`; multi-account SSE failover prevents single-account 429 failures; and relative forward-slash paths (`public/hero.png`, conversion notices on JPEG/WebP MIME output) let Claude Code import generated assets straight into codebase files without extra path translation.
+- **Revert if:** Plain all-Claude launches should never start a background MCP-only listener.
+
+### [2026-11-23 10:12] Antigravity: separate Pro-plan Argon quota family (`"argon"`) and `"Argon"` usage bar from `"Gemini"`
+- **Context:** On Pro plans Google meters Gemini 4 Argon in its own weekly bucket (`gemini-argon-wtu-weekly` / `"Gemini 4 Argon"`), separate from `gemini-5h` / `gemini-weekly` (`Gemini 4 Neon`, `Gemini 4 Hydrogen`, `Gemini 3.8 Flash`); `parse_ag` and `family()` collapsed both into `"Gemini"`/`"gemini"`, hiding the 100% Argon bar in the Usage popup and blocking `gemini-4-neon` whenever Argon hit 100%.
+- **Options:** A) keep `family()` returning `"gemini"` for wire translation while adding `quota_family()` (`"argon"` for Argon models) and parsing Argon buckets as `"Argon"` (with `Proxy::recheck` falling back `"argon"` to `"Gemini"` bars on Ultra plans that have no separate Argon group) / B) split `family()` itself into `"argon"` everywhere / C) treat Argon solely as a per-model block without `retrieveUserQuotaSummary` integration
+- **Chosen:** A (confidence ~97%)
+- **Why:** Wire translation (`build_as`, `contents`, `web_search`, `count_tokens`, `Tx::fam`) still needs `"gemini"` for Argon, while quota scheduling/blocking (`quota_family`), `parse_ag`, `Proxy::recheck`, and the Usage popup (`ag_bars` and dropdown) treat `"Argon"`/`"argon"` independently so Argon exhaustion never blocks `gemini-4-neon` on Pro plans and still covers Ultra's shared bucket.
+- **Revert if:** Google merges Argon back into the main Gemini bucket on all plans or introduces a distinct wire protocol for Argon.
+
+### [2026-11-24 19:22] Gateway: Claude Platform simulation API toggle, browser CORS opt-in, normalized SSE/errors, and `/v1/messages/batches`
+- **Context:** The user approved implementing all 6 recommendations from the Official Anthropic Gateway Research Report behind a clickable Settings toggle button (`Claude Platform simulation API`).
+- **Options:** A) Gate strict `anthropic-version` requirement, full `anthropic-organization-id` / `anthropic-ratelimit-*` headers, normalized SSE `event: error` / `ping` framing (`forward_anthropic`), and local async `/v1/messages/batches` lifecycle behind `Gateway::claude_platform_sim` (toggled via `Enable`/`Enabled` button in Settings → Gateway), plus separate `Gateway::allow_browser_cors` switch for `anthropic-dangerous-direct-browser-access: true` (always blocked if `any_key`), OpenAI `reasoning_effort` → adaptive/disabled thinking, and `402`/`409`/`504` error mappings / B) Always require strict headers & expose Batches unconditionally
+- **Chosen:** A (confidence ~95%)
+- **Why:** Keeps existing gateway callers without `anthropic-version` working identically when simulation mode is off, allows instant one-click opt-in to strict Cloud Platform behavior and Batches emulation, prevents unauthenticated browser exposure unless `allow_browser_cors && !any_key`, and ensures SSE streams always emit `event: error` on mid-stream drops and `event: ping` keepalives every 15 s.
+- **Revert if:** Browser SDK CORS should be enabled by default whenever an API key exists, or `/v1/messages/batches` needs disk persistence across restarts.
+
+### [2026-11-24 19:55] Gateway Claude naming/capabilities, per-model effort disable, transparent HTTPS proxy mode, and warning cleanup
+- **Context:** Users requested (1) fixing Gateway `Claude` tier naming where connected Claude Code clients saw custom-model behavior / unchangeable effort sliders, (2) a per-model setting to disable Claude Code effort settings (e.g. for `gemini-4-hydrogen-sonar` failing with `400 Thinking level is unsupported: THINKING_LEVEL_XHIGH`), (3) a togglable `HTTPS_PROXY` transparent interception mode preserving native Claude Code features like Remote Control, and (4) fixing all build compiler warnings.
+- **Options:** A) Implement all four fixes cleanly in-place: strip internal `@tier` suffixes in Gateway replies via `x-ccat-shown-model` + expose official human `display_name`, `"anthropic"` ownership, `claude-mythos-*` -> Fable mapping, and nested Anthropic `capabilities` (`effort`, `thinking.types.adaptive`); add live-synced `Config::no_effort_models` in Settings → Routing + automatic step-down/strip retry on `400 Thinking level is unsupported` in `antigravity/proxy.rs`; add togglable `Config::https_proxy` in Settings → Routing backed by `src/proxy/https.rs` (`rcgen`/`rustls` per-install ECDSA P-256 Root CA `ca-cert.pem`/`ca-key.pem`, `CONNECT api.anthropic.com:443` MITM with loopback inference bridging, Upgrade/WebSocket relay, and raw TCP passthrough for all non-Anthropic hosts); and gate test-only helpers (`#[cfg(test)]`) plus clean unused imports/elided lifetimes / `gemini_web` compatibility items / B) Split a separate proxy binary or require external mitmproxy/mkcert binaries
+- **Chosen:** A (confidence ~95%)
+- **Why:** Reusing the in-process `Proxy` listener with `CONNECT` dispatch and `rustls` + `rcgen` avoids external tooling or port/token duplication, leaves `ANTHROPIC_BASE_URL` mode as the untouched default when `https_proxy` is off, and fixes both client-side capability discovery (`capabilities.effort`) and upstream `THINKING_LEVEL_XHIGH` rejections systematically.
+- **Revert if:** Upstream Claude Code requires HTTP/2 over `HTTPS_PROXY` (`alpn_protocols = ["h2", "http/1.1"]`) or additional Anthropic subdomains beyond `api.anthropic.com` need interception.
+
+### [2026-11-27 11:28] Antigravity: prevent `MALFORMED_FUNCTION_CALL` on tool-less turns and stop Hold/breaker cascades
+- **Context:** Tool-less (`declared_tools: 0`) `gemini-4-hydrogen` requests in `agy CLI` mode received `agy_system.txt` (which instructs the model to call `read_file` / search tools in the workspace) with `tools: []`, causing Gemini to hallucinate `find_by_name` / `grep_search` and abort with `MALFORMED_FUNCTION_CALL`; `ccat` mapped every non-`STOP` `finishReason` to `529`, tripping the circuit breaker (`59 failures in a row`), flagging healthy Google accounts `unstable`, and trapping `Sonnet` in the Hold loop (`Waiting for reset limit · time unknown`). Logs also showed occasional `400 Got function response with name 'tool'` from orphaned `tool_result` blocks.
+- **Options:** A) Add `Failure::model_stop`, map non-`STOP` `finishReason` to `model_stop_fail(502, ...)` (bypassing `waitable`, `Fail::Limit`, circuit breaker, `Pool::note_error`, and `"overloaded_error"`), use a minimal `agy::system_no_tools()` prompt on uncached tool-less turns while preserving non-harness system text, append a no-tools reminder / `toolConfig.mode = "VALIDATED"` on `MALFORMED_FUNCTION_CALL` retries, and fold orphaned `tool_result` blocks into plain user text / B) Default Antigravity back to Legacy mode globally
+- **Chosen:** A (confidence ~95%)
+- **Why:** Keeps `agy CLI` prompt caching and request framing intact for real tool turns while eliminating tool hallucinations on `declared_tools: 0` turns, and ensures model generation stops never masquerade as quota/overload failures (`529`).
+- **Revert if:** Google begins returning `529` directly for overload via `finishReason` (rather than HTTP status or `error` object) and expects Hold-loop retries on non-`STOP` finish reasons.
+
+### [2026-11-27 12:15] Reject Anthropic `message-threads` continuation on non-Official routes
+- **Context:** In `https_proxy` mode, Claude Code 2.1.332 talks to `api.anthropic.com` and enables the `message-threads-2026-08-12` beta, sending delta-only `thread: {"type": "continue", "previous_message_id": "..."}` requests with no prior messages, no `system` prompt, and `declared_tools: 0`. Previously, `tool_result` delta turns accidentally triggered Google's `400 Got function response with name 'tool'` (making Claude Code resend `thread.type = "create"` with full history and tools), while plain-text user turns on Antigravity ran without history or tools, triggering `MALFORMED_FUNCTION_CALL` and 9+ minute Hold cascades on the older running binary; moreover, folding orphaned `tool_result` blocks in the 11:28 fix would let `tool_result` delta turns pass through without history/tools too.
+- **Options:** A) Reject `thread.continue` locally with HTTP `400 invalid_request_error` in `src/proxy/mod.rs` for all non-Official upstreams (without touching `ctx.breaker` or Hold) + strip `thread` and `message-threads-*` beta headers for third-party Anthropic `Endpoint`s in `src/proxy/http.rs` / B) Reconstruct full `messages`/`system`/`tools` state server-side in `ccat` across `thread.continue` turns
+- **Chosen:** A (confidence ~97%)
+- **Why:** Claude Code 2.1.332 already automatically falls back within milliseconds to `thread: {"type": "create"}` (full history, system prompt, and tools) upon receiving a `400` on `thread.continue`, whereas server-side thread reconstruction risks subtle state desync across compaction, rewinds, `/model` switches, and mid-conversation tool changes, while `Upstream::Official` stays completely untouched.
+- **Revert if:** A future Claude Code client stops falling back to `thread.type = "create"` when `thread.continue` returns `400` and requires transparent server-side thread hydration.
+
+### [2026-11-27 22:51] Disable Claude Code experimental Code Mode on every `ccat` launch
+- **Context:** Claude Code turns on experimental Code Mode (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`), which disables Remote Control and locks sessions so they can only be resumed with Code Mode on; the user requested turning off Code Mode whenever a `ccat` instance opens.
+- **Options:** A) Unconditionally set `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE="0"` in `prepare()`'s child env and pin it in `claude_settings()` (`--settings` `env`) on every `ccat` launch / B) Only set it in process env (can be overridden by `~/.claude/settings.json`) / C) Add a Settings UI toggle
+- **Chosen:** A (confidence ~92%)
+- **Why:** Setting it in both the child process env and CLI `--settings` `env` ensures neither inherited shell variables nor `~/.claude/settings.json` can re-enable Code Mode on any plain or routed `ccat` launch, preserving Remote Control and session resumability without extra UI clutter.
+- **Revert if:** Users want an opt-in Settings toggle to allow Code Mode inside `ccat` sessions, or want an explicit shell `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` to win.
+
+### [2026-11-28 22:47] Automatic 5-hour quota window scheduler (`warmup`), tray keep-alive, and multi-account wave modes
+- **Context:** Providers with 5-hour rolling/session-anchored quota windows (Claude Code, ChatGPT/Codex, and paid Antigravity Gemini / Claude & GPT / Argon buckets) only start their 5-hour countdown on the first inference request. Based on `tokens.jsonl` history (149k calls across 39 days showing active coding `10:00–02:00` with peaks at `11:00`, `14:00`, and `19:00–00:00` and sleep `03:00–09:00`), pre-warming at `07:00, 12:00, 17:00, 22:00` unlocks 4 full 5-hour resets per waking day (`12:00, 17:00, 22:00, 03:00`). Additionally, Windows `run_tray` previously exited 10 s after the last CLI closed, which would prevent morning pre-warms unless kept resident.
+- **Options:** A) Add `src/warmup.rs` + `Settings → Quota schedule` (`Page::Schedule`) with default `07:00, 12:00, 17:00, 22:00` slots, one-click `Recommend from history` analyzer, 3 multi-account modes (`AllAtOnce` default with 3 s anti-burst spacing, `TwoWaves` +1 h split, `Staggered` `5h/N`), minimal 1-token warm-up pings (`claude -p "1" --model haiku --no-session-persistence --tools ""`, direct `streamGenerateContent` `maxOutputTokens: 1` for Antigravity, locked `/responses` for Codex), floating-vs-started 5h detection (`is_five_hour_active`), `warmup.json` deduplication + error backoff, tray keep-alive when `warmup.enabled || gateway.on`, and optional OS login startup (`HKCU\...\Run` / `LaunchAgents`) / B) External Windows Task Scheduler script only / C) Hardcode staggered-only multi-account scheduling
+- **Chosen:** A (confidence ~94%)
+- **Why:** Keeping scheduling native in the single-instance `ccat` tray works cross-platform without external scripts, avoids double-pinging already-active 5h windows or 100%-exhausted weekly buckets, respects ChatGPT's cross-process refresh-token lock and Claude CLI's own OAuth lifecycle, and defaults multi-account pools to `AllAtOnce` (3 s spacing) so all `N` paid accounts achieve all 4 daily windows and reset cleanly together while still offering `TwoWaves` (+1 h) and `Staggered` (`5h/N`) in Settings.
+- **Revert if:** Any provider begins penalizing 1-token session-start pings or changes unstarted 5h quota summary semantics.
+
+
+
+### [2026-11-28 23:12] Codex / ChatGPT: opt-in Fast mode (`service_tier: "priority"`) in Settings → Codex
+- **Context:** User requested supporting Fast mode on Codex/ChatGPT with a toggle in Codex settings. Verified against `codex-cli` (`0.164.0`) model catalog and wire framing: Codex represents Fast mode as `"service_tier": "priority"` in `/responses` bodies (plus `;tier=priority` in `x-codex-routing-hint` on `/backend-api/codex/responses`), advertises model support via `service_tiers` (`id: "priority"`) / `additional_speed_tiers` (`"fast"`) on `/codex/models`, and omits `service_tier` when a model explicitly advertises empty `service_tiers`.
+- **Options:** A) Provider-wide `Provider::chatgpt_fast: bool` switch in Settings → Codex synced live to `chatgpt::Pool`, sending `service_tier: "priority"` (and `;tier=priority` routing hint on Legacy) whenever `ChatgptModel::fast != Some(false)`, with automatic per-model strip-and-retry if upstream returns `400` / `subscription_sharing_unsupported_capability` on `service_tier` / B) Tie Codex Fast mode to Claude Code's `/fast` (`req["speed"] == "fast"`) / C) Hardcode `service_tier: "fast"` string literal without catalog/retry checks
+- **Chosen:** A (confidence ~96%)
+- **Why:** Matches the user's explicit request for a Settings → Codex toggle (independent of Anthropic's `/fast` billing toggle), uses `"priority"` which both Official `/v1/responses` and undocumented `/backend-api/codex/responses` accept natively (whereas ChatGPT backend frames can reject `"fast"`), avoids 400 round-trips on models advertising `service_tiers: []` while still working on un-refetched configs or Official `/v1/models` catalogs (`fast: None`) with automatic one-shot fallback, and leaves 1-token `warmup` pings on standard tier.
+- **Revert if:** OpenAI deprecates `"priority"` in favor of `"fast"`-only on a future endpoint or users want per-tier rather than provider-level Fast mode.
+
+
+### [2026-12-03 10:14] Codex redesign: per-account dual logins (`Codex` + `Official API`), per-account settings, cache/quota scheduler, and 4-layer failover
+- **Context:** Previously `ChatGPT`/`Codex` stored global provider-level `chatgpt_legacy` and `chatgpt_fast` settings, split Official and Codex OAuth logins for the same email into separate rows, created a new `ureq::Agent` per request, picked accounts in static FIFO order without prompt-cache affinity or per-account quota spreading, and tracked only one shared `Usage::chatgpt` source. The user approved redesigning Codex into isolated per-account cards where each account manages its own Fast Mode, Login via Codex (required for usage), Login via Official API (optional, encouraged), and Route selection (`Codex` vs `Official API`), maximizing speed, token savings, feature coverage, and multi-account failover.
+- **Options:** A) Unified `ChatgptAccount` with dual credential stems (`codex_key`, `official_key`), automatic email-based migration of legacy configs, persistent `Pool::http` connection reuse, `chatgpt::selection::Scheduler` (30-min `(account, route)` prompt-cache affinity + per-account `wham/usage` load spreading + 97% proactive handover), cached session tool prefix retention on multi-turn toolless sub-turns, parallel dual-catalog model fetch (`/codex/models` ∪ `/v1/models`), 4-layer pre-stream failover (`(account, route)` isolation), and per-account `Usage::chatgpt_accounts` + `gpt_bars` aggregation / B) Keep separate account rows per OAuth client and only add per-row switches
+- **Chosen:** A (user-approved; confidence ~97%)
+- **Why:** Pairing both logins onto one `ChatgptAccount` lets `wham/usage` (from Codex login) drive real-time quota scheduling and UI bars even when an account routes inference over OpenAI's documented Official API, eliminates ~150–400ms TLS handshakes via `Pool::http`, preserves 80–95% server prompt cache across multi-account pools and toolless sub-turns, and enables instant intra-account `Codex` ↔ `Official API` failover on model gates, per-app caps, or single-route outages while skipping straight to the next account on plan-wide `usage_limit_reached`.
+- **Revert if:** OpenAI unifies `wham/usage` onto Official SIWC tokens and removes the separate Codex OAuth endpoint, making dual credential slots unnecessary.
+
+### [2026-12-05 12:31] Codex account identity and final Responses output
+- **Context** Account labels hid email domains, and a targeted Official API sign-in could overwrite the original credential when the browser returned a different user. The proxy log also recorded three GPT turns that returned 529 through both routes.
+- **Options** A) Use full email labels, request interactive sign-in, verify identity before reusing credential files, and read final SSE output / B) Change account labels and retry 529 responses.
+- **Chosen** A (confidence ~95%).
+- **Why** Existing credentials stay tied to the verified identity. Final message content and refusals reach clients even when text deltas are absent, without replaying deltas already sent.
+- **Revert if** OpenAI changes the OAuth account selection parameters or guarantees final output through a different Responses event contract.
+
+### [2026-12-05 13:12] Wider Settings and explicit browser sign-in
+- **Context** Codex users need to compare account usage quickly, choose how to open a sign-in link, and use the supplied Anthropic fonts.
+- **Options** A) Show condensed account summaries with expandable controls, share an explicit sign-in menu, and load local fonts in a wider Settings shell / B) Keep each account's controls and sign-in actions inline.
+- **Chosen** A (confidence ~95%).
+- **Why** Account summaries keep limits and Fast status visible. A shared OAuth menu leaves the browser launch up to the user. Gemini Web keeps its isolated sign-in profile available in its menu.
+- **Revert if** A provider stops accepting a browser handoff or a condensed account summary hides information needed for routing decisions.
+
+### [2026-12-05 13:37] Full-width Settings, platform sidebar and notifications
+- **Context** Settings rows needed consistent alignment, padded input fields, no hand cursor, and a pane that resizes with the window. Completed tasks needed desktop notifications.
+- **Options** A) Use native Mica and AppKit Sidebar material, and send OS notifications with generic status text / B) Use an identical simulated background on every platform and keep results inline.
+- **Chosen** A (confidence ~95%).
+- **Why** The system owns the sidebar backdrop and notification delivery. Settings can resize without widening text fields past their row and reports task outcomes without displaying account details in notifications.
+- **Revert if** A renderer change prevents the native backdrop from appearing or the platform removes support for an unpackaged application's notification delivery.
+
+### [2026-12-05 18:13] Compact Settings with a shared type scale
+- **Context** The expanded Settings layout had more space than needed, and similar text had different sizes across pages.
+- **Options** A) Reduce shared spacing and use named sizes for each role / B) Adjust individual pages and controls.
+- **Chosen** A (confidence ~96%).
+- **Why** Provider pages and model pickers share the same font hierarchy. Tighter rows and an inset inside text fields keep controls readable and leave more content visible.
+- **Revert if** Compact rows clip text at the supported minimum window width.

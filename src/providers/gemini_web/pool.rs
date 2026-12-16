@@ -72,6 +72,7 @@ impl Pool {
         }
     }
 
+    #[allow(dead_code)]
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -92,7 +93,7 @@ impl Pool {
     }
 
     /// Acquires a queue slot and waits until concurrency limits permit admission.
-    pub fn acquire_slot(&self, cancel: &AtomicBool, timeout: Duration) -> Result<SlotGuard, Failure> {
+    pub fn acquire_slot(&self, cancel: &AtomicBool, timeout: Duration) -> Result<SlotGuard<'_>, Failure> {
         let ticket_id = crate::common::uuid();
         let pid = std::process::id();
         let start = Instant::now();
@@ -204,7 +205,7 @@ impl Pool {
         });
     }
 
-    pub fn record_failure(&self, account_id: &str, error_msg: &str, cooldown_secs: u64) {
+    pub fn record_failure(&self, account_id: &str, _error_msg: &str, cooldown_secs: u64) {
         let _ = store::mutate_accounts_in(&self.root, |accs| {
             if let Some(a) = accs.iter_mut().find(|a| a.id == account_id) {
                 a.error_count += 1;
@@ -265,6 +266,9 @@ impl Pool {
             let session_arc = match self.get_session(&account) {
                 Ok(s) => s,
                 Err(f) => {
+                    if f.network {
+                        return Err(f);
+                    }
                     excluded.insert(account.id.clone());
                     self.record_failure(&account.id, &f.message, 15);
                     continue;
@@ -301,6 +305,9 @@ impl Pool {
                     return Ok(());
                 }
                 Err(f) => {
+                    if f.network {
+                        return Err(f);
+                    }
                     // Pre-content error: retry with next account if available
                     excluded.insert(account.id.clone());
                     self.record_failure(&account.id, &f.message, if f.status == 429 { 60 } else { 15 });

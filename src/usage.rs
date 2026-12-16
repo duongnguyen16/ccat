@@ -5,7 +5,7 @@
 //! Antigravity: `retrieveUserQuotaSummary` per Google account.
 
 use crate::providers::antigravity::parse_ag;
-use crate::providers::chatgpt::{fetch_chatgpt, gpt_has_login};
+use crate::providers::chatgpt::{fetch_account_usage, gpt_bars, gpt_has_login};
 use crate::providers::claude::{claude_login, claude_set_up, fetch_claude};
 use crate::antigravity;
 use serde::{Deserialize, Serialize};
@@ -19,20 +19,36 @@ pub const SETTINGS_FLAG: &str = "--ccat-settings";
 /// Set on a tray started by Restart: it waits for the old one to let go of the single-tray mutex.
 const RESTART_ENV: &str = "CCAT_TRAY_RESTART";
 
-/// The tray's Reload: each Antigravity account's plan asked again (in parallel), then
+/// The tray's Reload: each Antigravity account's plan and enabled models asked again (in parallel), then
 /// every usage source fetched. Running sessions follow the saved config.
 fn reload_all() {
     let (mut cfg, loaded) = crate::load();
     if let Some(p) = cfg.providers.iter_mut().find(|p| p.antigravity) {
-        std::thread::scope(|s| {
-            for a in p.accounts.iter_mut() {
-                s.spawn(move || {
-                    if let Ok(plan) = antigravity::plan_of(a) {
-                        a.plan = plan;
-                    }
-                });
-            }
+        let updated = std::thread::scope(|s| {
+            let handles: Vec<_> = p
+                .accounts
+                .iter_mut()
+                .map(|a| {
+                    s.spawn(move || {
+                        let mut got_models = false;
+                        if let Ok((plan_res, models_res)) = antigravity::inspect(a) {
+                            if let Ok(plan) = plan_res {
+                                a.plan = plan;
+                            }
+                            if let Ok(models) = models_res {
+                                a.models = models;
+                                got_models = true;
+                            }
+                        }
+                        got_models
+                    })
+                })
+                .collect();
+            handles.into_iter().any(|h| h.join().unwrap_or(false))
         });
+        if updated {
+            antigravity::sync_provider_models(&mut p.models, &p.accounts);
+        }
     }
     let _ = crate::save(&cfg, &loaded);
     refresh(true, true, true, true, true, true);
@@ -63,6 +79,12 @@ pub struct Bar {
     /// Provider-supplied reset text when no timestamp is available.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reset_label: String,
+    /// Whether this quota expires rather than resets periodically (e.g. bonus credits).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expires: bool,
+    /// The provider says this window does not apply now (Antigravity's 5-hour bucket once the week is used up).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
 
 impl Bar {
@@ -120,10 +142,12 @@ pub struct Usage {
     /// "Team", "Max 5x"…; empty when there is no Claude login.
     pub plan: String,
     pub claude: Source,
-    /// ChatGPT's allowance (Work/Codex), from a Codex login: set when one exists.
+    /// ChatGPT's aggregated allowance (from enabled Codex logins), plus per-account breakdown for Settings → Codex & Pool scheduling.
     pub chatgpt: Source,
     pub chatgpt_plan: String,
     pub chatgpt_on: bool,
+    #[serde(default)]
+    pub chatgpt_accounts: HashMap<String, ChatgptAccountUsage>,
     /// Google account email → its quota.
     pub antigravity: HashMap<String, Source>,
     /// Ollama Cloud allowance / balance.
@@ -132,15 +156,37 @@ pub struct Usage {
     /// Gemini Web sessions & status.
     pub gemini_web: Source,
     pub gemini_web_on: bool,
-    /// Kiro's credits (Kiro CLI's login); `kiro_plan` is the subscription ("Kiro Free", "Kiro Pro").
+    /// Kiro's credits (`kiro_plan` is the subscription), plus per-account breakdown for Settings → Kiro.
     pub kiro: Source,
     pub kiro_on: bool,
     pub kiro_plan: String,
+    #[serde(default)]
+    pub kiro_accounts: HashMap<String, KiroAccountUsage>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct ChatgptAccountUsage {
+    pub plan: String,
+    pub source: Source,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct KiroAccountUsage {
+    pub plan: String,
+    pub bars: Vec<Bar>,
+    pub error: String,
+    pub fetched: u64,
 }
 
 /// The config, read only: the tray runs unseen, so it must never move a file it can't parse aside as `load` does.
 pub(crate) fn read_config() -> crate::Config {
-    fs::read_to_string(crate::config_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    let mut cfg: crate::Config = fs::read_to_string(crate::config_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    for p in cfg.providers.iter_mut().filter(|p| p.chatgpt) {
+        crate::providers::chatgpt::migrate_provider(p);
+    }
+    cfg
 }
 
 fn config_stamp() -> Option<std::time::SystemTime> {
@@ -369,7 +415,7 @@ pub(crate) fn plan_name(kind: &str, tier: &str) -> String {
 // ---------------------------------------------------------------- Antigravity
 
 /// Google access tokens live an hour: kept per refresh token so a poll every few minutes doesn't refresh each time.
-fn google_token(refresh: &str) -> Result<String, String> {
+pub(crate) fn google_token(refresh: &str) -> Result<String, String> {
     static CACHE: Mutex<Option<HashMap<String, (String, std::time::Instant)>>> = Mutex::new(None);
     let mut g = CACHE.lock().unwrap();
     let cache = g.get_or_insert_with(HashMap::new);
@@ -393,7 +439,12 @@ pub fn ag_bars(sources: &[(&antigravity::Account, &Source)], group: &str) -> Vec
             groups.push(g);
         }
     }
-    groups.sort_by_key(|g| g != "Gemini");
+    groups.sort_by_key(|g| match g.as_str() {
+        "Gemini" => 0,
+        "Argon" => 1,
+        "Claude" => 2,
+        _ => 3,
+    });
     let mut out = Vec::new();
     for g in &groups {
         let label = |what: &str| if group.is_empty() { format!("{g} · {what}") } else { what.to_string() };
@@ -439,9 +490,10 @@ pub fn ag_bars(sources: &[(&antigravity::Account, &Source)], group: &str) -> Vec
 }
 
 /// The Antigravity accounts of `view` ("" = all, else one email) with their last answers; failed ones only if
-/// `stale` (every one failed: their last answers, greyed out).
+/// `stale` (every one failed: their last answers, greyed out). A turned-off account is left out of the "all" view (its
+/// numbers would skew the averages and the reset percentage); picked on its own, it still shows.
 fn ag_sources<'a>(u: &'a Usage, accounts: &'a [antigravity::Account], view: &str, stale: bool) -> Vec<(&'a antigravity::Account, &'a Source)> {
-    accounts.iter().filter(|a| view.is_empty() || a.email == view).filter_map(|a| u.antigravity.get(&a.email).map(|s| (a, s))).filter(|(_, s)| stale || s.error.is_empty()).collect()
+    accounts.iter().filter(|a| if view.is_empty() { !a.disabled } else { a.email == view }).filter_map(|a| u.antigravity.get(&a.email).map(|s| (a, s))).filter(|(_, s)| stale || s.error.is_empty()).collect()
 }
 
 /// The Antigravity bars the popup shows, which the tray dial and tooltip follow.
@@ -453,7 +505,7 @@ pub fn ag_view(u: &Usage, accounts: &[antigravity::Account], view: &str, group: 
 /// per-model weekly bars (Fable) only when `models`.
 pub(crate) fn tidy(bars: &[Bar], models: bool) -> Vec<Bar> {
     let week = |b: &Bar| b.label == "Weekly (7 day)";
-    let week_out = bars.iter().any(|b| week(b) && b.out());
+    let week_out = bars.iter().any(week) && bars.iter().filter(|b| week(b)).all(Bar::out);
     bars.iter().filter(|b| week(b) || (!week_out && (models || b.window != WEEK))).cloned().collect()
 }
 
@@ -464,9 +516,9 @@ pub fn ollama_active(cfg: &crate::Config) -> bool {
     cfg.providers.iter().any(|p| p.ollama && !p.disabled && !p.key.trim().is_empty())
 }
 
-/// Whether Kiro is on and uses Kiro CLI's login (an API key's credits are not listed).
+/// Whether Kiro is enabled with at least one non-API-key account (whose credits can be queried).
 pub fn kiro_active(cfg: &crate::Config) -> bool {
-    cfg.providers.iter().any(|p| p.kiro && !p.disabled && p.key.trim().is_empty() && crate::kiro::cli_db().is_file())
+    cfg.providers.iter().any(|p| p.kiro && !p.disabled && p.kiro_accounts.iter().any(|a| !a.disabled && !a.is_api_key()))
 }
 
 /// Whether Gemini Web is enabled in settings.
@@ -478,13 +530,35 @@ fn due(s: &Source, force: bool, now: u64) -> bool {
     now >= s.not_before && now.saturating_sub(s.fetched) >= if force { RELOAD_SECS } else { POLL_SECS }
 }
 
-/// ChatGPT's usage asked again at once, whatever the cooldowns say: after a sign-in or a mode switch the stored answer (often
-/// an error) was about a login that no longer is the one in use.
+/// ChatGPT's usage asked again at once across all Codex-connected accounts.
 pub fn refresh_chatgpt() -> Usage {
     let mut u = load_usage();
     (u.chatgpt.fetched, u.chatgpt.not_before) = (0, 0);
+    for e in u.chatgpt_accounts.values_mut() {
+        (e.source.fetched, e.source.not_before) = (0, 0);
+    }
     save_usage(&u);
     refresh(false, false, true, false, false, false)
+}
+
+/// Refreshes a single Codex account's `wham/usage` immediately (and updates the aggregated summary).
+pub fn refresh_chatgpt_account(key: &str) -> Usage {
+    let mut u = load_usage();
+    (u.chatgpt.fetched, u.chatgpt.not_before) = (0, 0);
+    let e = u.chatgpt_accounts.entry(key.to_string()).or_default();
+    (e.source.fetched, e.source.not_before) = (0, 0);
+    save_usage(&u);
+    refresh(false, false, true, false, false, false)
+}
+
+pub fn refresh_kiro() -> Usage {
+    let mut u = load_usage();
+    (u.kiro.fetched, u.kiro.not_before) = (0, 0);
+    for a in u.kiro_accounts.values_mut() {
+        a.fetched = 0;
+    }
+    save_usage(&u);
+    refresh(false, false, false, false, false, true)
 }
 
 /// Fetches whatever is due (`force` = a reload click: due after `RELOAD_SECS` instead of `POLL_SECS`; a 429's wait
@@ -511,14 +585,76 @@ pub fn refresh(force_claude: bool, force_ag: bool, force_gpt: bool, force_ollama
         }
         Some(Ok((_, plan))) => u.plan = plan,
     }
+    let gpt_accounts: Vec<crate::providers::chatgpt::ChatgptAccount> = cfg
+        .providers
+        .iter()
+        .filter(|p| p.chatgpt && !p.disabled)
+        .flat_map(|p| p.chatgpt_accounts.iter().filter(|a| a.has_codex()).cloned())
+        .collect();
+    u.chatgpt_accounts.retain(|k, _| gpt_accounts.iter().any(|a| a.key == *k));
     u.chatgpt_on = gpt_has_login(&cfg);
-    if !u.chatgpt_on {
+    if gpt_accounts.is_empty() {
         (u.chatgpt, u.chatgpt_plan) = (Source::default(), String::new());
-    } else if due(&u.chatgpt, force_gpt, t) {
-        u.chatgpt.fetched = t;
-        match fetch_chatgpt(&cfg) {
-            Ok((plan, bars)) => (u.chatgpt_plan, u.chatgpt.bars, u.chatgpt.error) = (plan, bars, String::new()),
-            Err((e, wait)) => (u.chatgpt.error, u.chatgpt.not_before) = (e, t + wait),
+    } else {
+        for a in &gpt_accounts {
+            let entry = u.chatgpt_accounts.entry(a.key.clone()).or_default();
+            if (!a.disabled || entry.source.fetched == 0) && due(&entry.source, force_gpt, t) {
+                entry.source.fetched = t;
+                match fetch_account_usage(a) {
+                    Ok((plan, bars)) => {
+                        if !plan.is_empty() {
+                            entry.plan = plan;
+                        }
+                        entry.source.bars = bars;
+                        entry.source.error.clear();
+                    }
+                    Err((e, wait)) => {
+                        entry.source.error = e;
+                        entry.source.not_before = t + wait;
+                    }
+                }
+            }
+        }
+        if !u.chatgpt_on {
+            (u.chatgpt, u.chatgpt_plan) = (Source::default(), String::new());
+        } else {
+            let enabled_pairs: Vec<_> = gpt_accounts
+                .iter()
+                .filter(|a| !a.disabled)
+                .filter_map(|a| {
+                    let e = u.chatgpt_accounts.get(&a.key)?;
+                    let plan = if e.plan.is_empty() { &a.plan } else { &e.plan };
+                    Some((plan.as_str(), &e.source))
+                })
+                .collect();
+            let healthy: Vec<_> = enabled_pairs
+                .iter()
+                .copied()
+                .filter(|(_, s)| s.error.is_empty() && !s.bars.is_empty())
+                .collect();
+            if !healthy.is_empty() {
+                u.chatgpt.bars = gpt_bars(&healthy);
+                u.chatgpt.error.clear();
+                u.chatgpt.fetched = healthy.iter().map(|(_, s)| s.fetched).max().unwrap_or(t);
+                let mut plans: Vec<String> = healthy
+                    .iter()
+                    .filter(|(plan, _)| !plan.is_empty())
+                    .map(|(plan, _)| plan_name(&plan.to_lowercase(), ""))
+                    .collect();
+                plans.sort_unstable();
+                plans.dedup();
+                u.chatgpt_plan = match (healthy.len(), plans.len()) {
+                    (1, _) => plans.into_iter().next().unwrap_or_default(),
+                    (n, 1) => format!("{} · {n}", plans[0]),
+                    (n, _) => format!("{n} accts"),
+                };
+            } else if let Some((_, first_err)) = enabled_pairs.iter().find(|(_, s)| !s.error.is_empty()) {
+                u.chatgpt.error = first_err.error.clone();
+                u.chatgpt.fetched = first_err.fetched;
+                u.chatgpt.bars = gpt_bars(&enabled_pairs);
+            } else {
+                (u.chatgpt, u.chatgpt_plan) = (Source::default(), String::new());
+            }
         }
     }
     u.antigravity.retain(|email, _| accounts.iter().any(|a| a.email == *email));
@@ -559,11 +695,44 @@ pub fn refresh(force_claude: bool, force_ag: bool, force_gpt: bool, force_ollama
     u.kiro_on = kiro_active(&cfg);
     if !u.kiro_on {
         (u.kiro, u.kiro_plan) = (Source::default(), String::new());
-    } else if due(&u.kiro, force_kiro, t) {
-        u.kiro.fetched = t;
-        match crate::kiro::fetch_usage("") {
-            Ok((plan, bars)) => (u.kiro_plan, u.kiro.bars, u.kiro.error) = (plan, bars, String::new()),
-            Err(e) => u.kiro.error = e,
+        u.kiro_accounts.clear();
+    } else {
+        let kaccounts: Vec<crate::kiro::KiroAccount> = cfg
+            .providers
+            .iter()
+            .filter(|p| p.kiro && !p.disabled)
+            .flat_map(|p| p.kiro_accounts.iter().filter(|a| !a.is_api_key()).cloned())
+            .collect();
+        let active_ids: Vec<String> = kaccounts.iter().map(|a| a.stable_id()).collect();
+        u.kiro_accounts.retain(|id, _| active_ids.contains(id));
+        for mut acc in kaccounts {
+            let id = acc.stable_id();
+            let entry = u.kiro_accounts.entry(id).or_default();
+            if force_kiro || t.saturating_sub(entry.fetched) >= POLL_SECS {
+                entry.fetched = t;
+                match crate::kiro::fetch_account_usage(&mut acc) {
+                    Ok((plan, bars)) => {
+                        entry.plan = plan;
+                        entry.bars = bars;
+                        entry.error.clear();
+                    }
+                    Err(e) => entry.error = e,
+                }
+            }
+        }
+        // Summary for tray / usage popup: first enabled non-error account, else first enabled account.
+        let primary = cfg
+            .providers
+            .iter()
+            .filter(|p| p.kiro && !p.disabled)
+            .flat_map(|p| p.kiro_accounts.iter().filter(|a| !a.disabled && !a.is_api_key()))
+            .filter_map(|a| u.kiro_accounts.get(&a.stable_id()))
+            .max_by_key(|s| (s.error.is_empty(), !s.bars.is_empty()));
+        if let Some(s) = primary {
+            u.kiro_plan = s.plan.clone();
+            u.kiro.bars = s.bars.clone();
+            u.kiro.error = s.error.clone();
+            u.kiro.fetched = s.fetched;
         }
     }
     save_usage(&u);
@@ -631,8 +800,8 @@ fn uses(cfg: &crate::Config) -> [bool; 6] {
     let mut on = [false; 6];
     for r in &cfg.tiers {
         for name in std::iter::once(&r.provider).chain(r.fallbacks.iter().map(|f| &f.provider)) {
-            match cfg.providers.iter().find(|p| p.name == *name) {
-                _ if name.is_empty() => on[0] = true,
+            match cfg.providers.iter().find(|p| p.name == *name && !p.disabled) {
+                _ if name.is_empty() && !cfg.claude_off => on[0] = true,
                 Some(p) if p.chatgpt => on[1] = true,
                 Some(p) if p.antigravity => on[2] = true,
                 Some(p) if p.ollama => on[3] = true,
@@ -654,6 +823,20 @@ fn shown(cfg: &crate::Config, mode: crate::ViewMode, avail: [bool; 6]) -> Vec<Sr
     if v.is_empty() { pick(false) } else { v }
 }
 
+fn tray_sources(cfg: &crate::Config, u: &Usage, claude: bool) -> (Vec<Src>, Vec<Bar>) {
+    let accounts = ag_accounts(cfg);
+    let ag = ag_view(u, &accounts, ag_selected_view(cfg, &accounts), &cfg.ag_group);
+    let sources = shown(cfg, cfg.tray_mode, [
+        claude && !cfg.claude_off,
+        gpt_has_login(cfg) && (!u.chatgpt.bars.is_empty() || !u.chatgpt.error.is_empty() || u.chatgpt.fetched == 0),
+        !ag.is_empty(),
+        ollama_active(cfg),
+        gemini_web_active(cfg),
+        kiro_active(cfg),
+    ]);
+    (sources, ag)
+}
+
 /// One dial part per shown source, in order. Antigravity takes the worse of its groups (Gemini, Claude & GPT)
 /// in the chosen view.
 pub fn icon_dials(u: &Usage, shown: &[Src], ag: &[Bar]) -> Vec<Dial> {
@@ -669,7 +852,12 @@ pub fn icon_dials(u: &Usage, shown: &[Src], ag: &[Bar]) -> Vec<Dial> {
             Src::ChatGpt => dial(&u.chatgpt),
             Src::Ollama => dial(&u.ollama),
             Src::GeminiWeb => dial(&u.gemini_web),
-            Src::Kiro => dial(&u.kiro),
+            Src::Kiro => {
+                let bars = if u.kiro.error.is_empty() { u.kiro.bars.as_slice() } else { &[] };
+                let monthly = bars.iter().find(|b| !is_bonus_bar(b) && (b.label == "Monthly:" || b.label.starts_with("Monthly"))).cloned();
+                let bonus = bars.iter().filter(|b| is_bonus_bar(b)).max_by(|a, b| a.used.total_cmp(&b.used)).cloned();
+                Dial { five: bonus, week: monthly }
+            }
             // Antigravity: within a row the plan with the most room (any of them serves those models), across model
             // groups the fullest (each group is different models)
             Src::Antigravity => {
@@ -748,8 +936,8 @@ pub fn icon_pixels(size: u32, dials: &[Dial], light_taskbar: bool, now: u64) -> 
         .map(|&(a, d)| if n == 1 { Arc { r, start: a, sweep: -TAU + 0.001, half: w / 2.0 } } else { Arc { r, start: a + d * t0, sweep: d * (span - 2.0 * t0), half: w / 2.0 } })
         .collect();
     // The pies sit inside the ring with a gap, clipped to their sector by the two bounding rays.
-    let pie_r = inner - (s * 0.07).max(1.0);
-    let pie = |x: f32, y: f32, (start, dir): (f32, f32), f: f32| -> f32 {
+    let pie_r_normal = inner - (s * 0.07).max(1.0);
+    let pie = |x: f32, y: f32, (start, dir): (f32, f32), f: f32, pie_r: f32| -> f32 {
         let d = x.hypot(y);
         let mut cover = (pie_r - d + 0.5).clamp(0.0, 1.0);
         if n > 1 {
@@ -767,19 +955,22 @@ pub fn icon_pixels(size: u32, dials: &[Dial], light_taskbar: bool, now: u64) -> 
             let (x, y) = (pxx as f32 + 0.5 - c, c - (py as f32 + 0.5));
             let (mut rgb, mut a) = (ink, 0.0f32);
             for (i, dial) in dials.iter().enumerate() {
+                let has_ring = dial.five.is_some();
+                let pie_r = if has_ring { pie_r_normal } else { outer };
                 let week = dial.week.as_ref();
-                let track = pie(x, y, starts[i], 1.0) * 80.0 / 255.0;
-                let fill = pie(x, y, starts[i], week.map_or(0.0, |b| b.used as f32 / 100.0));
+                let track = pie(x, y, starts[i], 1.0, pie_r) * 80.0 / 255.0;
+                let fill = pie(x, y, starts[i], week.map_or(0.0, |b| b.used as f32 / 100.0), pie_r);
                 if track + fill > 0.0 {
                     rgb = if fill > 0.0 { tint(week) } else { ink };
                     a = fill + (1.0 - fill) * track;
                 }
-                let five = dial.five.as_ref();
-                let track = arcs[i].cover(x, y, 1.0) * 80.0 / 255.0;
-                let fill = arcs[i].cover(x, y, five.map_or(0.0, |b| b.used as f32 / 100.0));
-                if track + fill > 0.0 {
-                    rgb = if fill > 0.0 { tint(five) } else { ink };
-                    a = fill + (1.0 - fill) * track;
+                if let Some(five) = dial.five.as_ref() {
+                    let track = arcs[i].cover(x, y, 1.0) * 80.0 / 255.0;
+                    let fill = arcs[i].cover(x, y, five.used as f32 / 100.0);
+                    if track + fill > 0.0 {
+                        rgb = if fill > 0.0 { tint(Some(five)) } else { ink };
+                        a = fill + (1.0 - fill) * track;
+                    }
                 }
             }
             let i = ((py * size + pxx) * 4) as usize;
@@ -796,6 +987,14 @@ pub fn tooltip(u: &Usage, shown: &[Src], ag: &[Bar]) -> String {
         let pick = |w| bars.iter().filter(|b| b.window == w).map(|b| b.used).fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))));
         [("5h", pick(FIVE_HOURS)), ("7d", pick(WEEK))].iter().filter_map(|(n, v)| v.map(|v| format!("{n} {v:.0}%"))).collect::<Vec<_>>().join(" · ")
     };
+    let short_kiro = |bars: &[Bar]| {
+        let monthly = bars.iter().find(|b| !is_bonus_bar(b) && (b.label == "Monthly:" || b.label.starts_with("Monthly"))).map(|b| format!("Monthly {:.0}%", b.used));
+        let bonus = bars.iter().filter(|b| is_bonus_bar(b)).max_by(|a, b| a.used.total_cmp(&b.used)).map(|b| {
+            let name = crate::providers::kiro::enhance_bonus_name(&b.label);
+            format!("{name} {:.0}%", b.used)
+        });
+        [monthly, bonus].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    };
     let mut lines = vec!["ccat usage".to_string()];
     for s in shown {
         // Antigravity reads as its dial does.
@@ -809,7 +1008,12 @@ pub fn tooltip(u: &Usage, shown: &[Src], ag: &[Bar]) -> String {
             Src::GeminiWeb => &u.gemini_web,
             Src::Kiro => &u.kiro,
         };
-        lines.push(if src.error.is_empty() { format!("{} {}", s.label(), short(&src.bars)) } else { format!("{}: see window", s.label()) });
+        lines.push(if src.error.is_empty() {
+            let details = if *s == Src::Kiro { short_kiro(&src.bars) } else { short(&src.bars) };
+            if details.is_empty() { s.label().to_string() } else { format!("{} {}", s.label(), details) }
+        } else {
+            format!("{}: see window", s.label())
+        });
     }
     lines.join("\n").chars().take(127).collect()
 }
@@ -976,7 +1180,7 @@ mod macos {
             let click_x = screen_frame.origin.x + screen_frame.size.width / 2.0;
             let click_y_from_top = (screen_rect.size.height - screen_frame.origin.y).max(24.0);
 
-            if let Ok(exe) = std::env::current_exe() {
+            if let Ok(exe) = crate::usage::exe_path() {
                 let _ = std::process::Command::new(exe)
                     .args([POPUP_FLAG, &click_x.to_string(), &click_y_from_top.to_string()])
                     .stdin(std::process::Stdio::null())
@@ -996,7 +1200,7 @@ mod macos {
     }
 
     unsafe extern "C" fn menu_restart(_this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
-        if let Ok(exe) = std::env::current_exe() {
+        if let Ok(exe) = crate::usage::exe_path() {
             let _ = std::process::Command::new(exe)
                 .arg(TRAY_FLAG)
                 .env(RESTART_ENV, "1")
@@ -1025,9 +1229,7 @@ mod macos {
     unsafe fn update_button(button: *mut AnyObject) {
         let u = load_usage();
         let cfg = read_config();
-        let accounts: Vec<antigravity::Account> = cfg.providers.iter().filter(|p| p.antigravity).flat_map(|p| p.accounts.clone()).collect();
-        let ag = ag_view(&u, &accounts, &cfg.usage_view, &cfg.ag_group);
-        let src = shown(&cfg, cfg.tray_mode, [claude_set_up(), u.chatgpt_on && (!u.chatgpt.bars.is_empty() || !u.chatgpt.error.is_empty() || u.chatgpt.fetched == 0), !ag.is_empty(), ollama_active(&cfg), gemini_web_active(&cfg), kiro_active(&cfg)]);
+        let (src, ag) = tray_sources(&cfg, &u, claude_set_up());
 
         let size = 36u32;
         let pixels = icon_pixels(size, &icon_dials(&u, &src, &ag), false, now());
@@ -1080,6 +1282,7 @@ mod macos {
         };
 
         crate::gateway::spawn();
+        crate::warmup::spawn();
         std::thread::spawn(|| loop {
             refresh(false, false, false, false, false, false);
             std::thread::sleep(Duration::from_secs(15));
@@ -1217,7 +1420,7 @@ mod win {
     /// Their ids; `None` when the processes can't be listed.
     pub fn pids(skip: &[u32]) -> Option<Vec<u32>> {
         let settings = settings_pid();
-        let me = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).unwrap_or_default();
+        let me = crate::usage::exe_path().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).unwrap_or_default();
         let mut n = Vec::new();
         // SAFETY: a process snapshot walked with a correctly sized entry, then closed.
         unsafe {
@@ -1299,17 +1502,25 @@ mod win {
 /// Where there is no tray to fetch usage (a headless Linux session, `ccat --web`): fetches what is due every
 /// `POLL_SECS`, so a route held at a usage limit is put back when it resets. Sources fetched lately are skipped.
 pub fn spawn_refresher() {
+    crate::warmup::spawn();
     std::thread::spawn(|| loop {
         refresh(false, false, false, false, false, false);
         std::thread::sleep(std::time::Duration::from_secs(POLL_SECS));
     });
 }
 
+/// This program's path as it was when it started. An install over a running exe renames the old copy aside (Windows
+/// won't overwrite it), so `current_exe` would then name that copy; helpers started from here must run the new one.
+pub(crate) fn exe_path() -> std::io::Result<std::path::PathBuf> {
+    static EXE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().ok()).clone().ok_or_else(|| std::io::Error::other("no exe path"))
+}
+
 pub fn ensure_tray() {
     #[cfg(windows)]
     if !win::tray_running() {
         use std::os::windows::process::CommandExt;
-        if let Ok(exe) = std::env::current_exe() {
+        if let Ok(exe) = crate::usage::exe_path() {
             // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: no console, and not killed with this terminal.
             let _ = std::process::Command::new(exe)
                 .arg(TRAY_FLAG)
@@ -1322,7 +1533,7 @@ pub fn ensure_tray() {
     }
     #[cfg(target_os = "macos")]
     if !macos::tray_running() {
-        if let Ok(exe) = std::env::current_exe() {
+        if let Ok(exe) = crate::usage::exe_path() {
             let _ = std::process::Command::new(exe)
                 .arg(TRAY_FLAG)
                 .stdin(std::process::Stdio::null())
@@ -1375,8 +1586,9 @@ pub fn run_tray() {
         }
     }));
 
-    // The tray is the one ccat that always runs: it serves the gateway (when Settings has it on).
+    // The tray is the one ccat that always runs: it serves the gateway and the 5h quota scheduler (when Settings has them on).
     crate::gateway::spawn();
+    crate::warmup::spawn();
     // Fetching happens off the message loop, so the tray stays responsive; results arrive through usage.json.
     std::thread::spawn(|| loop {
         refresh(false, false, false, false, false, false);
@@ -1385,10 +1597,7 @@ pub fn run_tray() {
 
     let draw = |u: &Usage| {
         let cfg = read_config();
-        let accounts: Vec<antigravity::Account> = cfg.providers.iter().filter(|p| p.antigravity).flat_map(|p| p.accounts.clone()).collect();
-        let ag = ag_view(u, &accounts, &cfg.usage_view, &cfg.ag_group);
-        // ChatGPT in Official mode answers with no numbers (see `fetch_chatgpt`): nothing to show a dial for.
-        let src = shown(&cfg, cfg.tray_mode, [claude_set_up(), u.chatgpt_on && (!u.chatgpt.bars.is_empty() || !u.chatgpt.error.is_empty() || u.chatgpt.fetched == 0), !ag.is_empty(), ollama_active(&cfg), gemini_web_active(&cfg), kiro_active(&cfg)]);
+        let (src, ag) = tray_sources(&cfg, u, claude_set_up());
         let size = win::icon_size();
         let icon = Icon::from_rgba(icon_pixels(size, &icon_dials(u, &src, &ag), win::light_taskbar(), now()), size, size).ok();
         (icon, tooltip(u, &src, &ag))
@@ -1433,7 +1642,7 @@ pub fn run_tray() {
                 use std::os::windows::process::CommandExt;
                 // SAFETY: the tray just got the click, so it may hand the foreground on.
                 unsafe { AllowSetForegroundWindow(u32::MAX) };
-                let child = std::env::current_exe().and_then(|exe| {
+                let child = crate::usage::exe_path().and_then(|exe| {
                     Command::new(exe).args([POPUP_FLAG, &msg.wParam.to_string(), &msg.lParam.to_string()]).creation_flags(0x0000_0008 | 0x0000_0200).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
                 });
                 if let Ok(c) = child {
@@ -1472,7 +1681,7 @@ pub fn run_tray() {
                 // Restart: a fresh tray (the installed exe, as it is now), sessions untouched.
                 3 => {
                     kill_popup();
-                    let fresh = std::env::current_exe().and_then(|exe| Command::new(exe).arg(TRAY_FLAG).env(RESTART_ENV, "1").creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn());
+                    let fresh = crate::usage::exe_path().and_then(|exe| Command::new(exe).arg(TRAY_FLAG).env(RESTART_ENV, "1").creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn());
                     if fresh.is_ok() {
                         break;
                     }
@@ -1495,7 +1704,11 @@ pub fn run_tray() {
         }
         if msg.hwnd.is_null() && msg.message == WM_TIMER {
             let popup_pid: Vec<u32> = popup.lock().unwrap().as_ref().map(|c| c.id()).into_iter().collect();
-            if win::others(&popup_pid) == 0 {
+            let stay_resident = {
+                let c = read_config();
+                c.warmup.enabled || c.gateway.on
+            };
+            if !stay_resident && win::others(&popup_pid) == 0 {
                 // Grace for a restart: a new ccat started within the window keeps the tray.
                 if lonely_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(10) {
                     if let Some(c) = popup.lock().unwrap().as_mut() {
@@ -1533,7 +1746,7 @@ const GREEN: egui::Color32 = egui::Color32::from_rgb(0x3f, 0xa8, 0x5f);
 const GREEN_TRACK: egui::Color32 = egui::Color32::from_rgb(0x0d, 0x2e, 0x18);
 const PURPLE: egui::Color32 = egui::Color32::from_rgb(0x9a, 0x6c, 0xe0);
 const PURPLE_TRACK: egui::Color32 = egui::Color32::from_rgb(0x28, 0x1a, 0x42);
-const ORANGE: egui::Color32 = egui::Color32::from_rgb(0xe0, 0x8a, 0x2e);
+pub(crate) const ORANGE: egui::Color32 = egui::Color32::from_rgb(0xe0, 0x8a, 0x2e);
 const ORANGE_TRACK: egui::Color32 = egui::Color32::from_rgb(0x3d, 0x26, 0x0c);
 const RED: egui::Color32 = egui::Color32::from_rgb(0xcf, 0x3b, 0x3b);
 const RED_TRACK: egui::Color32 = egui::Color32::from_rgb(0x42, 0x10, 0x10);
@@ -1630,44 +1843,83 @@ fn sections(cfg: &crate::Config, u: &Usage, claude: bool) -> Vec<Section> {
     let accounts = ag_accounts(cfg);
     let alias = |e: &str| e.split('@').next().unwrap_or(e).to_string();
     let mut out = Vec::new();
-    if claude {
+    if claude && !cfg.claude_off {
         out.push(Section { src: Src::Claude, title: "Claude", which: 0, bars: tidy(&u.claude.bars, cfg.show_fable), errors: [u.claude.error.clone()].into_iter().filter(|e| !e.is_empty()).collect(), stale: !u.claude.error.is_empty() });
     }
-    if u.chatgpt_on && (!u.chatgpt.bars.is_empty() || !u.chatgpt.error.is_empty()) {
-        out.push(Section { src: Src::ChatGpt, title: "Codex", which: 2, bars: tidy(&u.chatgpt.bars, false), errors: [u.chatgpt.error.clone()].into_iter().filter(|e| !e.is_empty()).collect(), stale: !u.chatgpt.error.is_empty() });
+    if gpt_has_login(cfg) {
+        let errors = account_errors(
+            cfg.providers.iter().filter(|p| p.chatgpt && !p.disabled)
+                .flat_map(|p| &p.chatgpt_accounts)
+                .filter(|a| !a.disabled && a.has_codex())
+                .filter_map(|a| u.chatgpt_accounts.get(&a.key).map(|e| (a.email.as_str(), e.source.error.as_str()))),
+            &u.chatgpt.error,
+        );
+        if !u.chatgpt.bars.is_empty() || !errors.is_empty() {
+            out.push(Section { src: Src::ChatGpt, title: "Codex", which: 2, bars: tidy(&u.chatgpt.bars, false), errors, stale: !u.chatgpt.error.is_empty() });
+        }
     }
     if ollama_active(cfg) && (!u.ollama.bars.is_empty() || !u.ollama.error.is_empty()) {
         out.push(Section { src: Src::Ollama, title: "Ollama", which: 3, bars: u.ollama.bars.clone(), errors: [u.ollama.error.clone()].into_iter().filter(|e| !e.is_empty()).collect(), stale: !u.ollama.error.is_empty() });
     }
-    if kiro_active(cfg) && (!u.kiro.bars.is_empty() || !u.kiro.error.is_empty()) {
-        out.push(Section { src: Src::Kiro, title: "Kiro", which: 5, bars: u.kiro.bars.clone(), errors: [u.kiro.error.clone()].into_iter().filter(|e| !e.is_empty()).collect(), stale: !u.kiro.error.is_empty() });
+    if kiro_active(cfg) {
+        let errors = account_errors(
+            cfg.providers.iter().filter(|p| p.kiro && !p.disabled)
+                .flat_map(|p| &p.kiro_accounts)
+                .filter(|a| !a.disabled && !a.is_api_key())
+                .filter_map(|a| u.kiro_accounts.get(&a.stable_id()).map(|e| (a.display_name(), e.error.as_str()))),
+            &u.kiro.error,
+        );
+        if !u.kiro.bars.is_empty() || !errors.is_empty() {
+            out.push(Section { src: Src::Kiro, title: "Kiro", which: 5, bars: u.kiro.bars.clone(), errors, stale: !u.kiro.error.is_empty() });
+        }
     }
     if gemini_web_active(cfg) && (!u.gemini_web.bars.is_empty() || !u.gemini_web.error.is_empty()) {
         out.push(Section { src: Src::GeminiWeb, title: "Gemini Web", which: 4, bars: u.gemini_web.bars.clone(), errors: [u.gemini_web.error.clone()].into_iter().filter(|e| !e.is_empty()).collect(), stale: !u.gemini_web.error.is_empty() });
     }
     if !accounts.is_empty() {
-        let mine = accounts.iter().filter(|a| cfg.usage_view.is_empty() || a.email == cfg.usage_view);
+        let view = ag_selected_view(cfg, &accounts);
+        let mine = accounts.iter().filter(|a| if view.is_empty() { !a.disabled } else { a.email == view });
         let errors = mine.clone().filter_map(|a| u.antigravity.get(&a.email).filter(|s| !s.error.is_empty()).map(|s| format!("{}: {}", alias(&a.email), s.error))).collect();
         let sources: Vec<&Source> = mine.filter_map(|a| u.antigravity.get(&a.email)).collect();
         // Every account failed: show what they last said, greyed out, rather than nothing.
         let stale = !sources.is_empty() && sources.iter().all(|s| !s.error.is_empty());
-        let bars = ag_bars(&ag_sources(u, &accounts, &cfg.usage_view, stale), &cfg.ag_group);
+        let bars = ag_bars(&ag_sources(u, &accounts, view, stale), &cfg.ag_group);
         out.push(Section { src: Src::Antigravity, title: "Antigravity", which: 1, bars, errors, stale });
     }
     let keep = shown(cfg, cfg.usage_view_mode, Src::ALL.map(|s| out.iter().any(|x| x.src == s)));
     keep.iter().filter_map(|s| out.iter().position(|x| x.src == *s).map(|i| out.swap_remove(i))).collect()
 }
 
+fn account_errors<'a>(accounts: impl Iterator<Item = (impl AsRef<str>, &'a str)>, summary: &str) -> Vec<String> {
+    let mut errors: Vec<_> = accounts.filter(|(_, error)| !error.is_empty()).map(|(name, error)| {
+        let name = name.as_ref();
+        if name.is_empty() { error.to_owned() } else { format!("{name}: {error}") }
+    }).collect();
+    if errors.is_empty() && !summary.is_empty() {
+        errors.push(summary.to_owned());
+    }
+    errors
+}
+
+/// Whether a row of bars is split into multiple columns or is a balance row.
+fn is_split(bars: &[Bar]) -> bool {
+    bars.len() > 1 || (!bars.is_empty() && bars[0].window == 0 && !bars[0].part.is_empty())
+}
+
 /// The window height the sections need, in points: the same sums the layout below adds up.
 fn height(sections: &[Section]) -> f32 {
-    let body: f32 = sections.iter().map(|s| SECTION_H + s.errors.len() as f32 * ERROR_H + rows(&s.bars).iter().map(|r| if r[0].part.is_empty() { BAR_BLOCK } else { BAR_BLOCK + PART_H }).sum::<f32>()).sum();
+    let body: f32 = sections.iter().map(|s| SECTION_H + rows(&s.bars).iter().map(|r| if is_split(r) { BAR_BLOCK + PART_H } else { BAR_BLOCK }).sum::<f32>()).sum();
     let gaps = sections.len().saturating_sub(1) as f32 * SECTION_GAP;
     let empty = if sections.is_empty() { ERROR_H * 2.0 } else { 0.0 };
     (PAD + HEADER_H + body + gaps + empty + PAD).ceil()
 }
 
 fn ag_accounts(cfg: &crate::Config) -> Vec<antigravity::Account> {
-    cfg.providers.iter().filter(|p| p.antigravity).flat_map(|p| p.accounts.clone()).collect()
+    cfg.providers.iter().filter(|p| p.antigravity && !p.disabled).flat_map(|p| p.accounts.clone()).collect()
+}
+
+fn ag_selected_view<'a>(cfg: &'a crate::Config, accounts: &[antigravity::Account]) -> &'a str {
+    if accounts.iter().any(|a| a.email == cfg.usage_view) { &cfg.usage_view } else { "" }
 }
 
 /// `h` points of space with a 1px rule across the middle.
@@ -1678,7 +1930,7 @@ fn rule(ui: &mut egui::Ui, h: f32) {
 }
 
 /// "just now", "45s ago", "3m ago", "2h ago"; "never" before the first answer.
-fn ago(t: u64, now: u64) -> String {
+pub(crate) fn ago(t: u64, now: u64) -> String {
     match now.saturating_sub(t) {
         _ if t == 0 => "never".into(),
         0..10 => "just now".into(),
@@ -1723,17 +1975,64 @@ fn tone(b: &Bar, now: u64, stale: bool, p: &crate::Pal) -> (egui::Color32, egui:
     }
 }
 
+/// Whether this bar represents a bonus/trial quota that expires rather than resets.
+pub fn is_bonus_bar(b: &Bar) -> bool {
+    b.expires
+        || b.label.starts_with("Bonus")
+        || b.label.to_lowercase().contains("kiroween")
+        || (!b.label.starts_with("Monthly") && !b.label.contains("5hr") && !b.label.contains("Session") && !b.label.contains("Weekly") && !b.label.is_empty())
+}
+
+/// Changes "Reset in ..." / "Resets in ..." / "Resets on ..." to "Expired in ...".
+pub fn format_expired(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix("Resets in ") {
+        format!("Expired in {rest}")
+    } else if let Some(rest) = text.strip_prefix("Resets on ") {
+        format!("Expired in {rest}")
+    } else if let Some(rest) = text.strip_prefix("Resets ") {
+        format!("Expired in {rest}")
+    } else if let Some(rest) = text.strip_prefix("Reset in ") {
+        format!("Expired in {rest}")
+    } else {
+        format!("Expired in {text}")
+    }
+}
+
+/// Derives the effective plan name for Kiro (e.g. "Pro Max*" from a 4000-credit bonus).
+pub fn kiro_effective_plan<'a>(plan: &'a str, bars: &[Bar]) -> std::borrow::Cow<'a, str> {
+    let bonus_credits: f64 = bars.iter().filter(|b| is_bonus_bar(b)).filter_map(|b| {
+        b.part.split('/').nth(1).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse::<f64>().ok())
+    }).sum();
+    if bonus_credits > 0.0 {
+        std::borrow::Cow::Borrowed(crate::providers::kiro::bonus_plan(bonus_credits))
+    } else if plan.is_empty() {
+        std::borrow::Cow::Borrowed("Kiro Free")
+    } else {
+        std::borrow::Cow::Borrowed(plan)
+    }
+}
+
 /// One row: its label, then its bars side by side (one bar: the whole width, its use beside the label; several: a
 /// line under each with its plan and use), each with its reset below.
-fn bar_row(ui: &mut egui::Ui, bars: &[Bar], now: u64, stale: bool) {
+fn bar_row(ui: &mut egui::Ui, bars: &[Bar], now: u64, stale: bool, credits_amount: bool) {
     let p = crate::pal(ui);
     let ink = if stale { p.muted } else { p.fg };
-    let split = !bars[0].part.is_empty();
+    let split = is_split(bars);
     ui.add_space(6.0);
     row(ui, LABEL_H, |ui| {
-        ui.label(egui::RichText::new(&bars[0].label).size(13.0).color(ink));
+        let label = if is_bonus_bar(&bars[0]) {
+            crate::providers::kiro::enhance_bonus_name(&bars[0].label)
+        } else {
+            bars[0].label.clone()
+        };
+        ui.label(egui::RichText::new(label).size(13.0).color(ink));
         if !split {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(egui::RichText::new(format!("{:.0}%", bars[0].used)).size(13.0).color(ink)));
+            let right = if credits_amount && !bars[0].part.is_empty() {
+                bars[0].part.clone()
+            } else {
+                format!("{:.0}%", bars[0].used)
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(egui::RichText::new(right).size(13.0).color(ink)));
         }
     });
     ui.add_space(BAR_GAP);
@@ -1781,11 +2080,23 @@ fn bar_row(ui: &mut egui::Ui, bars: &[Bar], now: u64, stale: bool) {
     }
     // Narrow columns drop the "Resets" and the clock time: "on Wed, 00:09", "in 3h 0m".
     let reset = |b: &Bar| {
-        let text = if !b.reset_label.is_empty() { b.reset_label.clone() } else { reset_text(b.resets, now, b.reset_pct) };
-        if split {
-            text.replacen("Resets ", "", 1).split(" (").next().unwrap_or("").to_string()
+        if !b.reset_label.is_empty() {
+            b.reset_label.clone()
+        } else if is_bonus_bar(b) {
+            if b.resets == 0 {
+                "No expiry".to_string()
+            } else if b.resets <= now {
+                "Expired".to_string()
+            } else {
+                format_expired(&reset_text(b.resets, now, b.reset_pct))
+            }
         } else {
-            text
+            let text = reset_text(b.resets, now, b.reset_pct);
+            if split {
+                text.replacen("Resets ", "", 1).split(" (").next().unwrap_or("").to_string()
+            } else {
+                text
+            }
         }
     };
     line(ui, RESET_H, &|b: &Bar| (reset(b), String::new()), 11.5, p.subtle);
@@ -1864,7 +2175,7 @@ impl Feed {
 
     /// A provider's block, headed "Your usage limits" with its plan, when it was updated and a reload (`which` as in
     /// `spawn_refresh`); a failed fetch shows its error over the last bars, greyed out.
-    pub(crate) fn limits(&self, ui: &mut egui::Ui, which: usize, plan: &str, bars: &[Bar], fetched: u64, error: &str) {
+    pub(crate) fn limits(&self, ui: &mut egui::Ui, which: usize, plan: &str, bars: &[Bar], fetched: u64, error: &str, credits_amount: bool) {
         let (p, now) = (crate::pal(ui), now());
         row(ui, SECTION_H, |ui| {
             ui.label(egui::RichText::new("Your usage limits").family(crate::anthropic()).size(16.0).color(p.fg));
@@ -1883,7 +2194,7 @@ impl Feed {
         if !error.is_empty() {
             row(ui, ERROR_H, |ui| ui.add(egui::Label::new(egui::RichText::new(error.replace(['\n', '\r'], " ")).size(12.0).color(p.danger)).truncate()).on_hover_text(error));
         }
-        limit_rows(ui, bars, now, !error.is_empty(), false);
+        limit_rows(ui, bars, now, !error.is_empty(), false, credits_amount);
     }
 }
 
@@ -1891,9 +2202,9 @@ impl Feed {
 pub(crate) fn account_limits(ui: &mut egui::Ui, bars: &[Bar], error: &str, off: bool) {
     let (p, now) = (crate::pal(ui), now());
     if !error.is_empty() {
-        ui.add(egui::Label::new(egui::RichText::new(error.replace(['\n', '\r'], " ")).size(11.5).color(p.danger)).truncate()).on_hover_text(error);
+        ui.add(egui::Label::new(egui::RichText::new(error.replace(['\n', '\r'], " ")).size(crate::settings::type_scale::CAPTION).color(p.danger)).truncate()).on_hover_text(error);
     }
-    limit_rows(ui, bars, now, off || !error.is_empty(), true);
+    limit_rows(ui, bars, now, off || !error.is_empty(), true, false);
 }
 
 /// "Updated 3m ago".
@@ -1911,6 +2222,9 @@ fn limit_groups(bars: &[Bar]) -> [Vec<&Bar>; 3] {
 /// A row's name as Claude's own page words it: "Session (5hr)" → "Current session", "Weekly (7 day)" → "All models",
 /// "Weekly Fable" → "Fable"; Antigravity's "Gemini · Weekly (7 day)" → "Gemini" (its weekly rows sit under the caption).
 fn limit_name(label: &str) -> String {
+    if label.starts_with("Bonus") || label.to_lowercase().contains("kiroween") {
+        return crate::providers::kiro::enhance_bonus_name(label);
+    }
     if let Some((group, what)) = label.split_once(" · ") {
         return if what.starts_with("Weekly") { group.into() } else { format!("{group} · {}", limit_name(what).to_lowercase()) };
     }
@@ -1922,8 +2236,14 @@ fn limit_name(label: &str) -> String {
 }
 
 /// "15% used"; a balance row (no window, a `part` such as "$12.40") says its part instead.
-fn used_text(b: &Bar) -> String {
-    if b.window == 0 && !b.part.is_empty() { b.part.clone() } else { format!("{:.0}% used", b.used) }
+fn used_text(b: &Bar, credits_amount: bool) -> String {
+    if credits_amount && !b.part.is_empty() {
+        b.part.clone()
+    } else if b.window == 0 && !b.part.is_empty() {
+        b.part.clone()
+    } else {
+        format!("{:.0}% used", b.used)
+    }
 }
 
 /// The grey line under a row's name: the provider's own words, else when the window resets; nothing for a row with
@@ -1933,12 +2253,20 @@ fn reset_line(b: &Bar, now: u64) -> String {
         b.reset_label.clone()
     } else if b.window == 0 {
         String::new()
+    } else if is_bonus_bar(b) {
+        if b.resets == 0 {
+            "No expiry".to_string()
+        } else if b.resets <= now {
+            "Expired".to_string()
+        } else {
+            format_expired(&reset_text(b.resets, now, b.reset_pct))
+        }
     } else {
         reset_text(b.resets, now, b.reset_pct)
     }
 }
 
-fn limit_rows(ui: &mut egui::Ui, bars: &[Bar], now: u64, stale: bool, compact: bool) {
+fn limit_rows(ui: &mut egui::Ui, bars: &[Bar], now: u64, stale: bool, compact: bool, credits_amount: bool) {
     let p = crate::pal(ui);
     if bars.is_empty() {
         ui.add_space(4.0);
@@ -1949,21 +2277,21 @@ fn limit_rows(ui: &mut egui::Ui, bars: &[Bar], now: u64, stale: bool, compact: b
     for (n, (caption, group)) in [("", &groups[0]), ("Weekly limits", &groups[1]), ("", &groups[2])].into_iter().filter(|(_, g)| !g.is_empty()).enumerate() {
         ui.add_space(if compact { 6.0 } else { 10.0 });
         if !caption.is_empty() {
-            let (size, color) = if compact { (12.0, p.muted) } else { (15.0, p.fg) };
+            let (size, color) = if compact { (crate::settings::type_scale::CAPTION, p.muted) } else { (15.0, p.fg) };
             ui.label(egui::RichText::new(caption).family(crate::anthropic()).size(size).color(color));
         } else if n > 0 {
             ui.add_space(4.0);
         }
         for b in group {
-            limit_row(ui, b, now, stale, compact);
+            limit_row(ui, b, now, stale, compact, credits_amount);
         }
     }
 }
 
 /// One limit: its name with the reset under it, a wide rounded bar, "15% used".
-fn limit_row(ui: &mut egui::Ui, b: &Bar, now: u64, stale: bool, compact: bool) {
+fn limit_row(ui: &mut egui::Ui, b: &Bar, now: u64, stale: bool, compact: bool, credits_amount: bool) {
     let p = crate::pal(ui);
-    let (h, name_w, pct_w, bar_h, (big, small)): (f32, f32, f32, f32, (f32, f32)) = if compact { (40.0, 170.0, 78.0, 8.0, (12.5, 11.0)) } else { (52.0, 210.0, 92.0, 10.0, (14.0, 12.0)) };
+    let (h, name_w, pct_w, bar_h, (big, small)): (f32, f32, f32, f32, (f32, f32)) = if compact { (36.0, 170.0, 78.0, 8.0, (crate::settings::type_scale::DETAIL, crate::settings::type_scale::CAPTION)) } else { (52.0, 210.0, 92.0, 10.0, (14.0, 12.0)) };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
     let name_w = name_w.min(rect.width() * 0.38);
     let ink = if stale { p.muted } else { p.fg };
@@ -1977,7 +2305,7 @@ fn limit_row(ui: &mut egui::Ui, b: &Bar, now: u64, stale: bool, compact: bool) {
         left.text(at(mid - big * 0.6), egui::Align2::LEFT_CENTER, limit_name(&b.label), egui::FontId::proportional(big), ink);
         left.text(at(mid + small * 0.9), egui::Align2::LEFT_CENTER, reset, egui::FontId::proportional(small), p.subtle);
     }
-    ui.painter().text(egui::pos2(rect.right(), mid), egui::Align2::RIGHT_CENTER, used_text(b), egui::FontId::proportional(big), ink);
+    ui.painter().text(egui::pos2(rect.right(), mid), egui::Align2::RIGHT_CENTER, used_text(b, credits_amount), egui::FontId::proportional(big), ink);
     let track = egui::Rect::from_x_y_ranges((rect.left() + name_w + 12.0)..=(rect.right() - pct_w - 12.0), (mid - bar_h / 2.0)..=(mid + bar_h / 2.0));
     let (fill_color, track_color) = tone(b, now, stale, p);
     ui.painter().rect_filled(track, bar_h / 2.0, track_color);
@@ -2308,7 +2636,7 @@ fn legend(ui: &mut egui::Ui, st: &Stats, more: &mut bool) {
     let hidden = st.keys.len() - shown;
     if hidden > 0 || *more && st.keys.len() > 6 {
         let text = if *more { "Show less".to_string() } else { format!("Show {hidden} more") };
-        if ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(p.subtle)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(p.subtle)).sense(egui::Sense::click())).clicked() {
             *more = !*more;
         }
     }
@@ -2725,7 +3053,7 @@ fn dots(ui: &mut egui::Ui) -> egui::Response {
     for d in [-5.0, 0.0, 5.0] {
         ui.painter().circle_filled(r.center() + egui::vec2(0.0, d), 1.6, color);
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
 // ---------------------------------------------------------------- popup window
@@ -2746,6 +3074,7 @@ pub(crate) fn segmented_lg<T: PartialEq + Copy>(ui: &mut egui::Ui, cur: &mut T, 
     segmented_layout(ui, cur, items, false, true)
 }
 
+#[cfg(test)]
 pub(super) fn segmented_full_width<T: PartialEq + Copy>(ui: &mut egui::Ui, cur: &mut T, items: &[(T, &str)]) -> bool {
     segmented_layout(ui, cur, items, true, false)
 }
@@ -2809,7 +3138,7 @@ fn chip(ui: &mut egui::Ui, name: &str, left: bool, right: bool) -> i32 {
         let color = if !on { p.subtle.gamma_multiply(0.4) } else if resp.hovered() { p.fg } else { p.muted };
         let (c, d) = (zone.center(), dir as f32 * 2.5);
         ui.painter().add(egui::Shape::line(vec![egui::pos2(c.x - d, c.y - 4.0), egui::pos2(c.x + d, c.y), egui::pos2(c.x - d, c.y + 4.0)], egui::Stroke::new(1.5, color)));
-        if on && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if on && resp.clicked() {
             moved = dir;
         }
     }
@@ -2846,6 +3175,9 @@ pub(crate) fn display_block(ui: &mut egui::Ui, g: &mut crate::settings::Cards, c
     });
     g.setting_w(ui, "Show Fable limit bar", "Claude's page and the usage window.", SETTING_W, |ui| {
         crate::switch(ui, &mut cfg.show_fable, "");
+    });
+    g.setting_w(ui, "Kiro credits", "Show as used / total credits ({n}/{m}) instead of percentage.", 240.0, |ui| {
+        ui.push_id("kiro-credits-amount", |ui| segmented_lg(ui, &mut cfg.kiro_credits_amount, &[(false, "%"), (true, "Credits")]));
     });
 }
 
@@ -2895,6 +3227,7 @@ struct Popup {
     loaded: Value,
     usage: Usage,
     stamp: Option<std::time::SystemTime>,
+    disk: crate::Disk,
     claude: bool,
     busy: [std::sync::Arc<std::sync::atomic::AtomicBool>; Src::ALL.len()],
     anchor: (f32, f32, f32),
@@ -2967,16 +3300,44 @@ impl Popup {
             }
             row(ui, SECTION_H, |ui| {
                 ui.label(egui::RichText::new(s.title).family(crate::anthropic()).size(15.0).color(p.fg));
+                if !s.errors.is_empty() {
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    let center = rect.center();
+                    let stroke = egui::Stroke::new(1.2, p.danger);
+                    ui.painter().add(egui::Shape::closed_line(vec![
+                        center + egui::vec2(0.0, -6.0),
+                        center + egui::vec2(6.0, 5.0),
+                        center + egui::vec2(-6.0, 5.0),
+                    ], stroke));
+                    ui.painter().line_segment([center + egui::vec2(0.0, -2.0), center + egui::vec2(0.0, 1.0)], stroke);
+                    ui.painter().circle_filled(center + egui::vec2(0.0, 3.0), 0.7, p.danger);
+                    response.on_hover_ui(|ui| {
+                        ui.set_max_width(280.0);
+                        for error in &s.errors {
+                            ui.add(egui::Label::new(format!("• {error}")).wrap());
+                        }
+                    });
+                }
                 if s.which == 1 {
                     // Which model group: a title-sized word that opens a list.
+                    let has_argon = self.cfg.ag_group == "Argon"
+                        || accounts.iter().any(|a| {
+                            self.usage
+                                .antigravity
+                                .get(&a.email)
+                                .is_some_and(|src| src.bars.iter().any(|b| b.label.starts_with("Argon")))
+                        });
                     let group = &mut self.cfg.ag_group;
                     let shown = if group.is_empty() { "All" } else { group.as_str() };
-                    let at = ui.add(egui::Label::new(egui::RichText::new(shown).family(crate::anthropic()).size(15.0).color(p.muted)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let at = ui.add(egui::Label::new(egui::RichText::new(shown).family(crate::anthropic()).size(15.0).color(p.muted)).sense(egui::Sense::click()));
                     chevron(ui, p.muted);
                     egui::Popup::menu(&at).show(|ui| {
                         ui.set_min_width(140.0);
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        for (v, name) in [("", "All"), ("Gemini", "Gemini"), ("Claude", "Claude")] {
+                        for (v, name) in [("", "All"), ("Gemini", "Gemini"), ("Argon", "Argon"), ("Claude", "Claude")] {
+                            if v == "Argon" && !has_argon {
+                                continue;
+                            }
                             if crate::pick_row(ui, group == v, name, false, "").clicked() {
                                 *group = v.to_string();
                                 ui.close();
@@ -2991,10 +3352,11 @@ impl Popup {
                         *reload = Some(s.which);
                     }
                     if s.which != 1 {
+                        let effective_kiro = kiro_effective_plan(&self.usage.kiro_plan, &self.usage.kiro.bars);
                         let plan = match s.which {
-                            0 => &self.usage.plan,
-                            2 => &self.usage.chatgpt_plan,
-                            5 => &self.usage.kiro_plan,
+                            0 => self.usage.plan.as_str(),
+                            2 => self.usage.chatgpt_plan.as_str(),
+                            5 => effective_kiro.as_ref(),
                             _ => "",
                         };
                         if !plan.is_empty() {
@@ -3015,9 +3377,9 @@ impl Popup {
                             }
                         };
                         let general_label = all_plan.unwrap_or("General");
-                        let shown = if view.is_empty() { general_label.to_string() } else { alias(view) };
+                        let shown = if accounts.iter().any(|a| a.email == *view) { alias(view) } else { general_label.to_string() };
                         // Plain mono text like the Claude plan beside it; a click lists the accounts with their plans.
-                        let at = ui.add(egui::Label::new(egui::RichText::new(shown).monospace().size(11.5).color(p.muted)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let at = ui.add(egui::Label::new(egui::RichText::new(shown).monospace().size(11.5).color(p.muted)).sense(egui::Sense::click()));
                         egui::Popup::menu(&at).show(|ui| {
                             ui.set_min_width(210.0);
                             ui.spacing_mut().item_spacing.y = 1.0;
@@ -3042,16 +3404,12 @@ impl Popup {
                     }
                 });
             });
-            for e in &s.errors {
-                // One line, cut to the window with the whole text on hover: a long message must not widen the window.
-                row(ui, ERROR_H, |ui| ui.add(egui::Label::new(egui::RichText::new(e.replace(['\n', '\r'], " ")).size(12.0).color(p.danger)).truncate()).on_hover_text(e));
-            }
             for r in rows(&s.bars) {
-                bar_row(ui, r, now, s.stale);
+                bar_row(ui, r, now, s.stale, self.cfg.kiro_credits_amount);
             }
         }
         if blocks.is_empty() {
-            ui.add(egui::Label::new(egui::RichText::new("Nothing to show: sign in to Claude Code, or add a Google account in ccat → Config.").size(11.5).color(p.subtle)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new("No usage to show for enabled providers.").size(11.5).color(p.subtle)).wrap());
         }
     }
 
@@ -3068,9 +3426,19 @@ impl Popup {
         for (tier, l) in held {
             let tip = format!("{} waiting at usage limits: {}", if l.held == 1 { "1 request".to_string() } else { format!("{} requests", l.held) }, crate::live::waits(&l, now));
             let badge_text = format!("Waiting for reset limit · {}", crate::live::nearest_wait(&l, now));
-            row(ui, 22.0, |ui| {
+            row(ui, 28.0, |ui| {
                 ui.label(egui::RichText::new(tier).size(12.5).color(p.fg).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::icon_btn(ui, crate::Icon::Reload).on_hover_text("Retry now (e.g. after the internet comes back)").clicked() {
+                        // Wake held requests in every session, and refresh usage so an account whose quota is back is unblocked.
+                        crate::live::ask_retry();
+                        let ctx = ui.ctx().clone();
+                        std::thread::spawn(move || {
+                            refresh(true, true, true, true, true, true);
+                            crate::live::ask_retry();
+                            ctx.request_repaint();
+                        });
+                    }
                     orange_badge(ui, &badge_text).on_hover_text(&tip);
                 });
             });
@@ -3117,7 +3485,7 @@ impl Popup {
         let range = (c.live_range as usize).min(RANGES.len() - 1);
         row(ui, 28.0, |ui| {
             // The range: a title that opens a list.
-            let at = ui.add(egui::Label::new(egui::RichText::new(RANGES[range]).family(crate::anthropic()).size(15.0).color(p.fg)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let at = ui.add(egui::Label::new(egui::RichText::new(RANGES[range]).family(crate::anthropic()).size(15.0).color(p.fg)).sense(egui::Sense::click()));
             chevron(ui, p.muted);
             egui::Popup::menu(&at).show(|ui| {
                 ui.set_min_width(140.0);
@@ -3179,6 +3547,11 @@ impl eframe::App for Popup {
         let stamp = usage_stamp();
         if stamp != self.stamp {
             (self.stamp, self.usage) = (stamp, load_usage());
+        }
+        if self.disk.changed(false) {
+            if let Some((cfg, loaded)) = crate::reload(&self.cfg, &self.loaded) {
+                (self.cfg, self.loaded) = (cfg, loaded);
+            }
         }
         ctx.request_repaint_after(Duration::from_secs(1));
         #[cfg(windows)]
@@ -3313,6 +3686,7 @@ pub fn run_popup(click: (f64, f64)) {
                 loaded,
                 usage,
                 stamp: usage_stamp(),
+                disk: crate::Disk::new(),
                 claude,
                 busy: Default::default(),
                 anchor,
@@ -3456,9 +3830,9 @@ mod tests {
         let names: Vec<String> = bars.iter().map(|b| limit_name(&b.label)).collect();
         assert_eq!(names, ["All models", "Additional tokens", "Current session", "Fable", "Monthly"]);
         assert_eq!((limit_name("Gemini · Session (5hr)"), limit_name("Gemini · Weekly (7 day)")), ("Gemini · current session".into(), "Gemini".into()));
-        assert_eq!((used_text(&bars[2]), used_text(&bars[3])), ("15% used".into(), "0% used".into()));
+        assert_eq!((used_text(&bars[2], false), used_text(&bars[3], false)), ("15% used".into(), "0% used".into()));
         let credits = Bar { label: "Credits".into(), part: "$12.40".into(), ..Default::default() };
-        assert_eq!((used_text(&credits), reset_line(&credits, 1)), ("$12.40".into(), String::new()), "a balance has no window to reset");
+        assert_eq!((used_text(&credits, false), reset_line(&credits, 1)), ("$12.40".into(), String::new()), "a balance has no window to reset");
         assert_eq!(reset_line(&Bar { reset_label: "Resets Sun".into(), ..bar("x", 0, 0.0) }, 1), "Resets Sun");
         assert_eq!(reset_line(&bar("Session (5hr)", FIVE_HOURS, 1.0), 1), "Starts when used");
         assert_eq!(tone(&bar("x", FIVE_HOURS, 100.0), 1, false, &crate::DARK).0, RED, "level colours as in the tray");
@@ -3498,12 +3872,58 @@ mod tests {
         ], "a missing reset_at falls back to now + reset_after_seconds");
         assert!(parse_wham(&serde_json::json!({}), 0).1.is_empty());
 
-        let cfg = crate::Config::default();
+        let cfg = crate::Config {
+            providers: vec![crate::Provider {
+                chatgpt: true,
+                chatgpt_accounts: vec![crate::providers::chatgpt::ChatgptAccount { codex_key: "codex".into(), ..Default::default() }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
         let mut u = Usage { chatgpt_on: true, chatgpt_plan: plan, chatgpt: Source { bars, ..Default::default() }, ..Default::default() };
         let s = sections(&cfg, &u, true);
         assert_eq!(s.iter().map(|s| s.title).collect::<Vec<_>>(), ["Claude", "Codex"], "between Claude and Antigravity");
-        u.chatgpt_on = false;
-        assert!(sections(&cfg, &u, false).is_empty(), "no Codex login: no section");
+        assert_eq!(tray_sources(&cfg, &u, true).0, [Src::Claude, Src::ChatGpt]);
+        let mut cfg = cfg;
+        let account = &mut cfg.providers[0].chatgpt_accounts[0];
+        account.key = "codex".into();
+        account.email = "codex@example.com".into();
+        u.chatgpt_accounts.insert(account.key.clone(), ChatgptAccountUsage {
+            source: Source { error: "Login expired".into(), ..Default::default() },
+            ..Default::default()
+        });
+        assert_eq!(sections(&cfg, &u, false)[0].errors, ["codex@example.com: Login expired"]);
+        assert!(!sections(&cfg, &u, false)[0].stale);
+        cfg.providers[0].disabled = true;
+        cfg.claude_off = true;
+        u.claude = u.chatgpt.clone();
+        assert!(sections(&cfg, &u, true).is_empty(), "disabled providers must hide even with cached usage");
+        assert!(tray_sources(&cfg, &u, true).0.is_empty());
+    }
+
+    #[test]
+    fn codex_combines_plus_and_team_quota_by_capacity() {
+        let source = |used, resets| Source {
+            bars: [FIVE_HOURS, WEEK].map(|window| Bar { used, resets, window, ..Default::default() }).to_vec(),
+            ..Default::default()
+        };
+        let plus = source(0.0, 1_000);
+        let team = source(90.0, 2_000);
+        let bars = gpt_bars(&[("Plus", &plus), ("Business", &team)]);
+        assert_eq!(bars.len(), 2);
+        for bar in bars {
+            assert_eq!(bar.used, 60.0);
+            assert_eq!(bar.resets, 1_000);
+            assert_eq!(bar.reset_pct, Some(33));
+            assert!(bar.part.is_empty());
+        }
+        let pro = source(100.0, 3_000);
+        let bars = gpt_bars(&[("Plus", &plus), ("Team", &team), ("Pro", &pro)]);
+        assert_eq!(bars[1].part, "Plus + Team");
+        assert_eq!(bars[1].used, 60.0);
+        assert_eq!(bars[2].part, "Pro");
+        assert_eq!(bars[2].used, 100.0);
+        assert_eq!(tidy(&bars, false).len(), 3, "the pooled session remains visible while Plus or Team has weekly quota");
     }
 
     #[test]
@@ -3526,6 +3946,7 @@ mod tests {
         u.antigravity.insert("a@x".into(), src(""));
         u.antigravity.insert("b@x".into(), src("boom"));
         let s = &sections(&cfg, &u, false)[0];
+        assert_eq!(s.errors, ["b: boom"]);
         assert!(!s.stale && !s.bars.is_empty() && s.bars.iter().all(|b| b.part.is_empty()), "one account answered: its bars, normal, not split");
 
         u.antigravity.insert("a@x".into(), src(""));
@@ -3545,6 +3966,14 @@ mod tests {
         u.claude = src("nope");
         let s = &sections(&cfg, &u, true)[0];
         assert!(s.stale && !s.bars.is_empty());
+
+        u.antigravity.insert("a@x".into(), src(""));
+        let mut cfg = cfg;
+        cfg.usage_view = "a@x".into();
+        assert_eq!(tray_sources(&cfg, &u, false).0, [Src::Antigravity]);
+        cfg.providers[0].disabled = true;
+        assert!(sections(&cfg, &u, false).is_empty());
+        assert!(tray_sources(&cfg, &u, false).0.is_empty());
     }
 
     #[test]
@@ -3690,6 +4119,11 @@ mod tests {
         let one = ag_bars(&[(&b, &pro_b)], "Gemini");
         assert!(one.len() == 2 && one.iter().all(|b| b.part.is_empty()), "one account: its own two bars, not split");
         assert_eq!(rows(&gemini).iter().map(|r| r.len()).collect::<Vec<_>>(), [1, 2], "the plans share a row");
+        // A turned-off account is not averaged into the "all" view, but shows when picked on its own.
+        let u = Usage { antigravity: [("pa@x".to_string(), pro_a.clone()), ("pb@x".to_string(), pro_b.clone())].into(), ..Default::default() };
+        let accts = [antigravity::Account { disabled: true, ..a.clone() }, b.clone()];
+        let emails = |v: &str| ag_sources(&u, &accts, v, false).iter().map(|(a, _)| a.email.clone()).collect::<Vec<_>>();
+        assert_eq!((emails(""), emails("pa@x")), (vec!["pb@x".to_string()], vec!["pa@x".to_string()]));
 
         // Claude and ChatGPT: a used-up week hides the session, and Fable shows only when asked.
         let claude_code = vec![bar("Session (5hr)", 10.0, 0, FIVE_HOURS), bar("Weekly (7 day)", 50.0, 0, WEEK), bar("Weekly Fable", 3.0, 0, WEEK)];
@@ -3899,6 +4333,101 @@ mod tests {
         assert!(should_close(true, Some(false), later, later, false), "...and counts again when it ends");
         assert!(!should_close(false, Some(false), t0, later, false), "never focused yet: not a click-away");
         assert!(!should_close(true, Some(true), t0, later, false) && !should_close(true, None, t0, later, false));
+    }
+
+    #[test]
+    fn kiro_icon_dials_and_big_pie() {
+        let monthly = Bar { label: "Monthly:".into(), used: 40.0, resets: 1000, window: 30 * 86_400, part: "20/50 credits".into(), expires: false, ..Default::default() };
+        let bonus = Bar { label: "kiroween-26".into(), used: 60.0, resets: 2000, window: 30 * 86_400, part: "60/100 credits".into(), expires: true, ..Default::default() };
+        let u_both = Usage { kiro: Source { bars: vec![monthly.clone(), bonus.clone()], ..Default::default() }, ..Default::default() };
+        let dials_both = icon_dials(&u_both, &[Src::Kiro], &[]);
+        assert_eq!(dials_both.len(), 1);
+        assert_eq!(dials_both[0].week.as_ref().unwrap().label, "Monthly:");
+        assert_eq!(dials_both[0].five.as_ref().unwrap().label, "kiroween-26");
+
+        let u_monthly = Usage { kiro: Source { bars: vec![monthly.clone()], ..Default::default() }, ..Default::default() };
+        let dials_monthly = icon_dials(&u_monthly, &[Src::Kiro], &[]);
+        assert_eq!(dials_monthly.len(), 1);
+        assert_eq!(dials_monthly[0].week.as_ref().unwrap().label, "Monthly:");
+        assert!(dials_monthly[0].five.is_none(), "no bonus means no five/ring");
+
+        // Verify big pie fills out to outer radius when five is None
+        let size = 32;
+        let px_big = icon_pixels(size, &[dials_monthly[0].clone()], false, 0);
+        let alpha_big = |x: u32, y: u32| px_big[((y * size + x) * 4 + 3) as usize];
+        let px_ring = icon_pixels(size, &[dials_both[0].clone()], false, 0);
+        let alpha_ring = |x: u32, y: u32| px_ring[((y * size + x) * 4 + 3) as usize];
+        assert!(alpha_big(16, 2) > 0, "big pie covers top near outer edge");
+        assert!(alpha_ring(16, 2) > 0, "outer ring also covers top near outer edge");
+
+        // Tooltip checks
+        assert_eq!(tooltip(&u_both, &[Src::Kiro], &[]), "ccat usage\nKiro Monthly 40% · Kiroween 26 60%");
+        assert_eq!(tooltip(&u_monthly, &[Src::Kiro], &[]), "ccat usage\nKiro Monthly 40%");
+
+        // Stripping of old "Bonus · " labels and name enhancement
+        let old_bonus = Bar { label: "Bonus · summer".into(), used: 10.0, resets: 1000, window: 30 * 86_400, part: "10/100 credits".into(), expires: true, ..Default::default() };
+        let u_old = Usage { kiro: Source { bars: vec![old_bonus], ..Default::default() }, ..Default::default() };
+        assert_eq!(tooltip(&u_old, &[Src::Kiro], &[]), "ccat usage\nKiro Summer 10%");
+        assert_eq!(limit_name("Bonus · special-pack"), "Special Pack");
+
+        // Format expired
+        assert_eq!(format_expired("Resets in 53 days (07:00)"), "Expired in 53 days (07:00)");
+        assert_eq!(format_expired("Resets on 30/10 (10:00)"), "Expired in 30/10 (10:00)");
+
+        // Effective plan derives Pro Max* from 4000 credits
+        let kiro_4000 = Bar { label: "Bonus · kiroween-26".into(), used: 17.0, resets: 1000, window: 30 * 86_400, part: "680.3 / 4000".into(), expires: false, ..Default::default() };
+        assert_eq!(kiro_effective_plan("Kiro Free", &[kiro_4000]), "Pro Max*");
+
+        // Split check: Kiro bars are single rows (not split columns)
+        assert!(!is_split(&[monthly]), "monthly credit bar is not split");
+        assert!(!is_split(&[bonus]), "bonus credit bar is not split");
+    }
+
+    #[test]
+    fn antigravity_argon_bucket_is_parsed_and_displayed_separately_from_gemini() {
+        let summary = json!({ "groups": [
+            { "displayName": "Gemini Models", "buckets": [
+                { "bucketId": "gemini-weekly", "remainingFraction": 0.46, "resetTime": "2026-11-28T08:49:32Z", "window": "weekly" },
+                { "bucketId": "gemini-5h", "remainingFraction": 0.96, "resetTime": "2026-11-23T07:53:54Z", "window": "5h" } ] },
+            { "displayName": "Claude and GPT models", "buckets": [
+                { "bucketId": "3p-weekly", "remainingFraction": 0, "resetTime": "2026-11-28T07:40:56Z", "window": "weekly" },
+                { "bucketId": "3p-5h", "remainingFraction": 0.38, "resetTime": "2026-11-23T07:14:13Z", "window": "5h", "disabled": true } ] },
+            { "displayName": "Gemini 4 Argon", "buckets": [
+                { "bucketId": "gemini-argon-wtu-weekly", "remainingFraction": 0, "resetTime": "2026-11-28T12:19:37Z", "window": "weekly" } ] }
+        ] });
+        let parsed = parse_ag(&summary);
+        let labels: Vec<&str> = parsed.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels, ["Gemini (5hr)", "Gemini (Weekly)", "Argon (Weekly)", "Claude (5hr)", "Claude (Weekly)"]);
+        assert!((parsed[1].used - 54.0).abs() < 0.01);
+        assert!((parsed[2].used - 100.0).abs() < 0.01);
+
+        let acct = antigravity::Account { email: "pro@x".into(), plan: "g1-pro-tier".into(), ..Default::default() };
+        let src = Source { bars: parsed, ..Default::default() };
+
+        let all = ag_bars(&[(&acct, &src)], "");
+        assert_eq!(
+            all.iter().map(|b| (b.label.as_str(), b.used.round())).collect::<Vec<_>>(),
+            [
+                ("Gemini · Session (5hr)", 4.0),
+                ("Gemini · Weekly (7 day)", 54.0),
+                ("Argon · Weekly (7 day)", 100.0),
+                ("Claude · Weekly (7 day)", 100.0),
+            ]
+        );
+        assert_eq!(limit_name("Argon · Weekly (7 day)"), "Argon");
+        assert!(!is_bonus_bar(&all[2]));
+
+        let gemini_only = ag_bars(&[(&acct, &src)], "Gemini");
+        assert_eq!(
+            gemini_only.iter().map(|b| (b.label.as_str(), b.used.round())).collect::<Vec<_>>(),
+            [("Session (5hr)", 4.0), ("Weekly (7 day)", 54.0)]
+        );
+
+        let argon_only = ag_bars(&[(&acct, &src)], "Argon");
+        assert_eq!(
+            argon_only.iter().map(|b| (b.label.as_str(), b.used.round())).collect::<Vec<_>>(),
+            [("Weekly (7 day)", 100.0)]
+        );
     }
 
     #[cfg(target_os = "macos")]

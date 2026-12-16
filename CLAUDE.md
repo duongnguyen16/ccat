@@ -8,7 +8,7 @@
 
 ## After Finishing a Task
 - When a task is done, **build and install it directly on the current machine/device** so I can test it. Don't ask, just do it.
-- Install command: `<FILL IN: e.g. flutter install / adb install -r build/app.apk / npm run build && npm link>`
+- Install command: `powershell -File scripts/install.ps1` (installs over running sessions and restarts only the tray; never quit the user's ccat sessions).
 - If the build or install fails, fix it and try again before reporting back. Only report back if you're truly stuck.
 
 ## Model Usage (Subagents)

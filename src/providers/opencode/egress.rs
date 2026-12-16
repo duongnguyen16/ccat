@@ -335,6 +335,7 @@ fn record_end(node_id: &str) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn snapshots(_scope: &str) -> Vec<Snapshot> {
     let lock = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
     lock.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
@@ -436,6 +437,8 @@ pub(crate) fn open(
             status: 429,
             message: "Egress pool max active streams reached".into(),
             retry_after: Some(1),
+            network: false,
+            model_stop: false,
         });
     }
 
@@ -548,6 +551,8 @@ pub(crate) fn open(
     struct StatusFrame {
         status: u16,
         retry_after: Option<u64>,
+        #[serde(default)]
+        error: Option<String>,
     }
     let frame: StatusFrame = match serde_json::from_str(&first_line) {
         Ok(f) => f,
@@ -572,6 +577,8 @@ pub(crate) fn open(
             status: frame.status,
             message: format!("HTTP {}", frame.status),
             retry_after: frame.retry_after,
+            network: frame.error.as_deref() == Some("transport error"),
+            model_stop: false,
         });
     }
 

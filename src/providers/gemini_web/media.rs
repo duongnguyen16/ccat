@@ -2,6 +2,8 @@
 //! Ports Canvas, Music, Video, and Deep Research capabilities from Argon Local bridge source
 //! directly into ccat without local HTTP sidecars or network bridges.
 
+#![allow(dead_code)]
+
 use super::wire::{self, Session, CANVAS_MODEL_SUFFIX, MUSIC_MODEL_SUFFIX};
 use crate::common::{fail, Failure};
 use serde_json::{json, Value};

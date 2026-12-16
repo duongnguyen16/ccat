@@ -9,10 +9,10 @@ mod providers;
 mod proxy;
 mod settings;
 mod usage;
-mod agent;
-mod remote;
 mod gateway;
 mod backup;
+mod orchestrator;
+mod warmup;
 
 use providers::{antigravity, chatgpt, gemini_web, kiro, ollama, Provider, AG_NAME, GEMINI_WEB_NAME, GPT_NAME, KIRO_NAME, OLLAMA_NAME};
 use providers::claude::fetch_claude_models;
@@ -67,6 +67,20 @@ struct Fallback {
     model: String,
 }
 
+/// User customization and pinning for a project directory shown in the launcher and Settings → Projects.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub(crate) struct ProjectConfig {
+    pub(crate) path: String,
+    /// Empty means auto-generated from the folder name.
+    pub(crate) name: String,
+    /// Icon key from `PROJECT_ICONS`; "" defaults to `"folder"`.
+    pub(crate) icon: String,
+    /// 24-bit RGB color; 0 selects a deterministic palette color from the path.
+    pub(crate) color: u32,
+    pub(crate) pinned: bool,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Config {
@@ -74,7 +88,12 @@ struct Config {
     /// Fable, Opus, Sonnet, Haiku (TIERS order).
     tiers: [Route; 4],
     recents: Vec<String>,
+    /// Per-project display name, icon, color, and pin state.
+    projects: Vec<ProjectConfig>,
     bypass: bool,
+    effort: orchestrator::Effort,
+    orchestrator_enabled: bool,
+    orchestrator: orchestrator::Settings,
     /// Claude model ids to spoof as, newest first; refreshed from models.dev at most every `REFRESH_SECS`.
     claude_models: Vec<String>,
     /// Latest GitHub release tag, from the same refresh.
@@ -124,8 +143,25 @@ struct Config {
     live_metric: u8,
     live_by: u8,
     live_cumulative: bool,
+    /// Kiro: show credits as "{n}/{m} credits" instead of "{n}%".
+    #[serde(default)]
+    kiro_credits_amount: bool,
+    /// Model ids (or effort base names) for which Claude Code's effort / thinking settings are ignored.
+    no_effort_models: Vec<String>,
+    /// Route Claude Code via `HTTPS_PROXY` + local CA instead of overriding `ANTHROPIC_BASE_URL` (preserves Remote Control).
+    https_proxy: bool,
     /// ccat's tiers served to other apps (see `gateway`).
     gateway: gateway::Gateway,
+    /// Automatic 5-hour quota window scheduler (see `warmup`).
+    warmup: warmup::Settings,
+}
+
+pub(crate) fn effort_disabled_set(models: &[String]) -> HashSet<String> {
+    models
+        .iter()
+        .map(|m| common::normalize_model_key(m))
+        .filter(|m| !m.is_empty())
+        .collect()
 }
 
 fn default_compact_window() -> u64 { 200_000 }
@@ -192,11 +228,14 @@ struct Launch {
     claude_off: bool,
     folder: String,
     bypass: bool,
+    claude_args: Vec<String>,
     fail_on_limit: bool,
     no_paid_fallback: bool,
     compress_tool_results: bool,
     compact_window: u64,
     hold_hours: u64,
+    no_effort_models: Vec<String>,
+    https_proxy: bool,
 }
 
 /// Whether a launch goes through ccat's local proxy: anything but every tier on Claude with no fallback. Plain
@@ -243,7 +282,11 @@ fn user_config_path() -> PathBuf {
 }
 
 #[cfg(not(test))]
-pub fn config_path() -> PathBuf { remote::root().map_or_else(user_config_path, |r| r.join("config.json")) }
+pub fn config_path() -> PathBuf {
+    std::env::var_os("CCAT_ROOT")
+        .map(PathBuf::from)
+        .map_or_else(user_config_path, |r| r.join("config.json"))
+}
 
 #[cfg(test)]
 pub fn config_path() -> PathBuf {
@@ -303,6 +346,17 @@ fn from_raw(raw: serde_json::Value) -> Config {
         }
         p.models.dedup();
     }
+    cfg.claude_models.retain(|m| !common::is_disabled_model(m));
+    for p in &mut cfg.providers {
+        p.models.retain(|m| !common::is_disabled_model(m));
+        p.custom.retain(|m| !common::is_disabled_model(m));
+        p.kiro_models.retain(|m| !common::is_disabled_model(&m.id));
+        p.chatgpt_models.retain(|m| !common::is_disabled_model(&m.slug));
+        for a in &mut p.accounts {
+            a.models.retain(|m| !common::is_disabled_model(m));
+            a.disabled_models.retain(|m| !common::is_disabled_model(m));
+        }
+    }
     let openai: Vec<String> = cfg.providers.iter().filter(|p| p.openai).map(|p| p.name.clone()).collect();
     for r in &mut cfg.tiers {
         if !openai.contains(&r.provider) {
@@ -314,13 +368,24 @@ fn from_raw(raw: serde_json::Value) -> Config {
     builtin_chatgpt(&mut cfg);
     builtin_ollama(&mut cfg);
     builtin_gemini_web(&mut cfg);
-    builtin_kiro(&mut cfg);
+    let had_kiro_accounts = raw
+        .get("providers")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.iter().any(|p| p["kiro"] == true && p.get("kiro_accounts").is_some()));
+    builtin_kiro(&mut cfg, !had_kiro_accounts);
     drop_muse(&mut cfg);
-    // The ChatGPT mode, once decided (see `Provider::gpt_legacy`), is kept: later changes of accounts cannot flip it.
-    if let Some(g) = cfg.providers.iter_mut().find(|p| p.chatgpt) {
-        g.chatgpt_legacy = Some(g.gpt_legacy());
-    }
+    normalize_spoofing(&mut cfg.tiers, &cfg.claude_models);
     cfg
+}
+
+pub(crate) fn normalize_spoofing(tiers: &mut [Route; 4], claude_models: &[String]) {
+    for (t, r) in tiers.iter_mut().enumerate() {
+        if r.provider.is_empty() {
+            r.claude_as.clear();
+        } else if r.claude_as.is_empty() {
+            r.claude_as = claude_choices(claude_models, Some(t)).into_iter().next().unwrap_or_default();
+        }
+    }
 }
 
 /// Before per-tier routing, tiers lived in each provider and the launcher picked one provider for all of them:
@@ -402,7 +467,12 @@ fn model_count(p: &Provider) -> usize {
 
 /// The ids behind `model_count`, in the order the pickers list them.
 fn model_names(p: &Provider) -> Vec<&str> {
-    p.models.iter().chain(p.custom.iter().filter(|c| !p.models.contains(c))).map(String::as_str).collect()
+    p.models
+        .iter()
+        .chain(p.custom.iter().filter(|c| !p.models.contains(c)))
+        .map(String::as_str)
+        .filter(|m| !common::is_disabled_model(m))
+        .collect()
 }
 
 /// Emails of the accounts turned off, for the proxy's pool.
@@ -468,6 +538,7 @@ fn builtin_chatgpt(cfg: &mut Config) {
         rest.push(p);
     }
     cfg.providers = rest;
+    chatgpt::migrate_provider(&mut gpt);
     cfg.providers.insert(1.min(cfg.providers.len()), gpt);
 }
 
@@ -540,7 +611,7 @@ fn builtin_gemini_web(cfg: &mut Config) {
 
 /// Kiro is a built-in provider: exactly one, fifth in the list (after Gemini Web). An endpoint a user had named "Kiro"
 /// is renamed (its tiers follow).
-fn builtin_kiro(cfg: &mut Config) {
+fn builtin_kiro(cfg: &mut Config, migrate: bool) {
     for p in cfg.providers.iter_mut().filter(|p| !p.kiro && p.name == KIRO_NAME) {
         let to = format!("{KIRO_NAME} endpoint");
         rename_routes(&mut cfg.tiers, KIRO_NAME, &to);
@@ -548,6 +619,9 @@ fn builtin_kiro(cfg: &mut Config) {
     }
     let main = cfg.providers.iter().position(|p| p.kiro);
     let mut k = main.map_or_else(|| Provider { name: KIRO_NAME.into(), kiro: true, ..Default::default() }, |i| cfg.providers.remove(i));
+    if migrate && k.kiro_accounts.is_empty() {
+        kiro::migrate_legacy_provider(&mut k);
+    }
     let old = std::mem::replace(&mut k.name, KIRO_NAME.into());
     rename_routes(&mut cfg.tiers, &old, KIRO_NAME);
     let mut rest = Vec::new();
@@ -723,6 +797,8 @@ fn visuals(p: &Pal, dark: bool) -> egui::Visuals {
     v
 }
 
+const INPUT_PADDING: egui::Margin = egui::Margin::symmetric(9, 5);
+
 fn setup(ctx: &egui::Context) {
     #[cfg(target_os = "macos")]
     unsafe {
@@ -734,13 +810,21 @@ fn setup(ctx: &egui::Context) {
         let _: () = msg_send![defs, setBool: false, forKey: key];
     }
 
-    // Bundled Console fonts (font/, latin subset) first; Windows fonts back them up for other scripts.
     let mut fonts = FontDefinitions::default();
-    let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts");
-    let system = |file: &str| fs::read(dir.join(file)).ok();
-    let faces: [(&str, FontFamily, Option<Vec<u8>>); 7] = [
-        // Anthropic Sans isn't openly licensed, so it isn't bundled: used when it's in `<config dir>onts`, else Inter.
-        ("anthropic", anthropic(), fs::read(config_path().with_file_name("fonts").join("anthropic-sans-medium.otf")).ok()),
+    let system_fonts = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts");
+    let configured_fonts = config_path().with_file_name("fonts");
+    let claude_fonts = configured_fonts.join("Claude");
+    let system = |file: &str| fs::read(system_fonts.join(file)).ok();
+    let claude = |file: &str| fs::read(claude_fonts.join(file)).ok();
+    // These user-provided typefaces are loaded locally. WOFF2 copies are for browsers.
+    let faces = [
+        ("interface", FontFamily::Proportional, claude("AnthropicInterface-Variable.ttf")),
+        ("anthropic", anthropic(), claude("AnthropicSans-Roman-Variable.ttf")),
+        ("anthropic-italic", anthropic_italic(), claude("AnthropicSans-Italic-Variable.ttf")),
+        ("anthropic-display", anthropic_display(), claude("AnthropicSansMicro-Display-Variable.ttf")),
+        ("anthropic-serif", serif(), claude("AnthropicSerif-Roman-Variable.ttf")),
+        ("anthropic-serif-italic", serif_italic(), claude("AnthropicSerif-Italic-Variable.ttf")),
+        ("anthropic-legacy", anthropic(), fs::read(configured_fonts.join("anthropic-sans-medium.otf")).ok()),
         ("inter", FontFamily::Proportional, Some(include_bytes!("../font/inter.ttf").to_vec())),
         ("segoe", FontFamily::Proportional, system("segoeui.ttf")),
         ("jetbrains", FontFamily::Monospace, Some(include_bytes!("../font/jetbrains-mono.ttf").to_vec())),
@@ -757,8 +841,9 @@ fn setup(ctx: &egui::Context) {
         *slot += 1;
     }
     let rest = fonts.families[&FontFamily::Proportional].clone();
-    fonts.families.get_mut(&serif()).unwrap().extend(rest.clone());
-    fonts.families.entry(anthropic()).or_default().extend(rest); // Inter when Anthropic Sans is absent
+    for family in [serif(), serif_italic(), anthropic(), anthropic_italic(), anthropic_display()] {
+        fonts.families.entry(family).or_default().extend(rest.iter().cloned());
+    }
     ctx.set_fonts(fonts);
 
     ctx.set_visuals_of(Theme::Dark, visuals(&DARK, true));
@@ -787,6 +872,18 @@ fn anthropic() -> FontFamily {
     FontFamily::Name("anthropic".into())
 }
 
+fn anthropic_display() -> FontFamily {
+    FontFamily::Name("anthropic-display".into())
+}
+
+fn anthropic_italic() -> FontFamily {
+    FontFamily::Name("anthropic-italic".into())
+}
+
+fn serif_italic() -> FontFamily {
+    FontFamily::Name("anthropic-serif-italic".into())
+}
+
 fn hint(ui: &mut egui::Ui, text: &str) {
     let p = pal(ui);
     ui.label(RichText::new(text).size(11.5).color(p.subtle));
@@ -809,15 +906,12 @@ fn field_btn(ui: &mut egui::Ui, width: f32, text: &str, mono: bool, muted: bool)
     let (rect, resp) = ui.allocate_exact_size(vec2(width, ui.spacing().interact_size.y), Sense::click());
     let fill = if resp.hovered() || resp.has_focus() { p.btn } else { p.field };
     ui.painter().rect_filled(rect, 8.0, fill);
-    let (font, color) = match (mono, muted) {
-        (_, true) => (FontId::proportional(13.0), p.subtle),
-        (true, _) => (FontId::monospace(12.0), p.fg),
-        _ => (FontId::proportional(13.0), p.fg),
-    };
+    let font = if mono && !muted { TextStyle::Monospace } else { TextStyle::Body }.resolve(ui.style());
+    let color = if muted { p.subtle } else { p.fg };
     let text_rect = rect.shrink2(vec2(12.0, 0.0));
     ui.painter().with_clip_rect(text_rect.with_max_x(text_rect.max.x - 20.0)).text(text_rect.left_center(), Align2::LEFT_CENTER, text, font, color);
     chevron(ui, egui::pos2(rect.right() - 16.0, rect.center().y), p.muted);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
 /// Full-width select-looking button: value on the left, chevron on the right.
@@ -843,8 +937,17 @@ fn pick_row(ui: &mut egui::Ui, checked: bool, text: &str, mono: bool, tag: &str)
         ui.painter().rect_filled(rect, 7.0, p.item);
     }
     let r = rect.shrink2(vec2(10.0, 0.0));
-    let font = if mono { FontId::monospace(12.0) } else { FontId::proportional(13.0) };
-    let reserved = if tag.is_empty() { 26.0 } else { 72.0 };
+    let font = if mono { TextStyle::Monospace } else { TextStyle::Body }.resolve(ui.style());
+    let tag_galley = (!tag.is_empty() && tag != FREE).then(|| ui.painter().layout_no_wrap(tag.to_string(), FontId::proportional(11.0), p.subtle));
+    let reserved = if tag.is_empty() {
+        26.0
+    } else if tag == FREE {
+        72.0
+    } else if let Some(g) = &tag_galley {
+        (g.size().x + 34.0).max(72.0)
+    } else {
+        72.0
+    };
     ui.painter().with_clip_rect(r.with_max_x(r.max.x - reserved)).text(r.left_center(), Align2::LEFT_CENTER, text, font, p.fg);
     if tag == FREE {
         // A green pill, like a provider's plan badge, so free models stand out in a long list.
@@ -853,13 +956,13 @@ fn pick_row(ui: &mut egui::Ui, checked: bool, text: &str, mono: bool, tag: &str)
         let pill = egui::Rect::from_min_size(r.right_center() - vec2(24.0 + galley.size().x + 12.0, 9.0), vec2(galley.size().x + 12.0, 18.0));
         ui.painter().rect_filled(pill, 9.0, green.gamma_multiply(0.16));
         ui.painter().galley(pill.center() - galley.size() / 2.0, galley, green);
-    } else if !tag.is_empty() {
-        ui.painter().text(r.right_center() - vec2(24.0, 0.0), Align2::RIGHT_CENTER, tag, FontId::proportional(11.0), p.subtle);
+    } else if let Some(galley) = tag_galley {
+        ui.painter().galley(r.right_center() - vec2(24.0 + galley.size().x, galley.size().y / 2.0), galley, p.subtle);
     }
     if checked {
         check(ui, egui::pos2(r.right() - 6.0, r.center().y), p.blue);
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
 /// The launcher's minimize button: a thin dash that fills on hover.
@@ -918,7 +1021,6 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> egui::Response {
 
 #[derive(Clone, Copy)]
 enum Icon {
-    New,
     Delete,
     GitHub,
     Reload,
@@ -941,7 +1043,7 @@ fn icon_btn(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let hot = resp.hovered() || resp.has_focus();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), match icon {
-        Icon::New => "New", Icon::Delete => "Delete", Icon::GitHub => "GitHub", Icon::Reload => "Reload",
+        Icon::Delete => "Delete", Icon::GitHub => "GitHub", Icon::Reload => "Reload",
         Icon::Rename => "Rename", Icon::Save => "Save", Icon::Fetch => "Fetch", Icon::Settings => "Settings", Icon::Minimize => "Minimize", Icon::Up => "Move up", Icon::Down => "Move down",
     }));
     let danger = matches!(icon, Icon::Delete);
@@ -962,7 +1064,7 @@ fn icon_btn(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
             pt.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], s);
         }
         Icon::Up | Icon::Down => {
-            let d = if matches!(icon, Icon::Up) { -1.0 } else { 1.0 };
+            let d = if matches!(icon, Icon::Up) { 1.0 } else { -1.0 };
             pt.add(egui::Shape::line(vec![c + vec2(-4.5, 2.0 * d), c + vec2(0.0, -2.5 * d), c + vec2(4.5, 2.0 * d)], s));
         }
         Icon::Settings => {
@@ -973,10 +1075,6 @@ fn icon_btn(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
             }).collect();
             pt.add(egui::Shape::closed_line(teeth, s));
             pt.circle_stroke(c, 2.3, s);
-        }
-        Icon::New => {
-            pt.line_segment([c - vec2(5.5, 0.0), c + vec2(5.5, 0.0)], s);
-            pt.line_segment([c - vec2(0.0, 5.5), c + vec2(0.0, 5.5)], s);
         }
         Icon::Delete => {
             pt.line_segment([c + vec2(-5.5, -3.5), c + vec2(5.5, -3.5)], s);
@@ -1027,6 +1125,199 @@ fn icon_btn(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
 
 // ---------------------------------------------------------------- app
 
+pub(crate) const PROJECT_COLORS: [(u32, &str); 8] = [
+    (0xE06C5A, "Coral"),
+    (0xD99B26, "Amber"),
+    (0x2FA36B, "Emerald"),
+    (0x1D9AAA, "Teal"),
+    (0x3B82F6, "Blue"),
+    (0x6366F1, "Indigo"),
+    (0x9B5DE5, "Purple"),
+    (0xEC4899, "Pink"),
+];
+
+pub(crate) const PROJECT_ICONS: [&str; 8] = ["folder", "diamond", "code", "terminal", "box", "star", "bolt", "globe"];
+
+fn norm_folder_key(path: &str) -> String {
+    let trimmed = path.trim().replace('\\', "/");
+    let stripped = trimmed.trim_end_matches('/');
+    if cfg!(windows) { stripped.to_ascii_lowercase() } else { stripped.to_string() }
+}
+
+pub(crate) fn same_folder(a: &str, b: &str) -> bool {
+    !a.trim().is_empty() && norm_folder_key(a) == norm_folder_key(b)
+}
+
+pub(crate) fn default_project_color(path: &str) -> u32 {
+    let key = norm_folder_key(path);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in key.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    PROJECT_COLORS[(h as usize) % PROJECT_COLORS.len()].0
+}
+
+pub(crate) fn project_auto_name(path: &str) -> String {
+    let p = path.trim().trim_end_matches(['/', '\\']);
+    Path::new(p)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.trim().to_string())
+}
+
+pub(crate) fn project_short_path(path: &str) -> String {
+    let norm = path.trim().replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 {
+        format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        norm
+    }
+}
+
+pub(crate) fn ensure_project<'a>(projects: &'a mut Vec<ProjectConfig>, path: &str) -> &'a mut ProjectConfig {
+    if let Some(idx) = projects.iter().position(|p| same_folder(&p.path, path)) {
+        if projects[idx].color == 0 {
+            projects[idx].color = default_project_color(path);
+        }
+        if projects[idx].icon.is_empty() {
+            projects[idx].icon = "folder".into();
+        }
+        return &mut projects[idx];
+    }
+    projects.push(ProjectConfig {
+        path: path.to_string(),
+        name: String::new(),
+        icon: "folder".into(),
+        color: default_project_color(path),
+        pinned: false,
+    });
+    projects.last_mut().unwrap()
+}
+
+pub(crate) struct ProjectEntry {
+    pub(crate) path: String,
+    pub(crate) display_name: String,
+    pub(crate) short_path: String,
+    pub(crate) icon: String,
+    pub(crate) color: u32,
+    pub(crate) pinned: bool,
+}
+
+/// Ordered launcher/settings project entries:
+/// 1. `cwd` (current directory, if non-empty)
+/// 2. Pinned projects (excluding `cwd`)
+/// 3. Recently launched / known projects (excluding `cwd` & pinned)
+pub(crate) fn ordered_projects(cfg: &Config, cwd: &str) -> Vec<ProjectEntry> {
+    let make = |path: &str| {
+        let meta = cfg.projects.iter().find(|p| same_folder(&p.path, path));
+        let auto = project_auto_name(path);
+        let custom_name = meta.map(|m| m.name.trim()).filter(|n| !n.is_empty());
+        let icon = meta.map(|m| m.icon.trim()).filter(|i| !i.is_empty()).unwrap_or("folder").to_string();
+        let color = meta.map(|m| m.color).filter(|&c| c != 0).unwrap_or_else(|| default_project_color(path));
+        let pinned = meta.is_some_and(|m| m.pinned);
+        ProjectEntry {
+            path: path.to_string(),
+            display_name: custom_name.unwrap_or(&auto).to_string(),
+            short_path: project_short_path(path),
+            icon,
+            color,
+            pinned,
+        }
+    };
+    let mut out = Vec::new();
+    let seen = |list: &[ProjectEntry], path: &str| list.iter().any(|e| same_folder(&e.path, path));
+    if !cwd.trim().is_empty() {
+        out.push(make(cwd.trim()));
+    }
+    for p in cfg.projects.iter().filter(|p| p.pinned && !p.path.trim().is_empty()) {
+        if !seen(&out, &p.path) {
+            out.push(make(&p.path));
+        }
+    }
+    for r in cfg.recents.iter().chain(cfg.projects.iter().map(|p| &p.path)) {
+        if !r.trim().is_empty() && !seen(&out, r) {
+            out.push(make(r));
+        }
+    }
+    out
+}
+
+pub(crate) fn paint_project_badge(ui: &egui::Ui, rect: egui::Rect, icon: &str, color_rgb: u32) {
+    let color = hex(color_rgb);
+    ui.painter().rect(
+        rect,
+        6.0,
+        color.gamma_multiply(0.18),
+        Stroke::new(1.1, color.gamma_multiply(0.75)),
+        StrokeKind::Inside,
+    );
+    let c = rect.center();
+    let s = Stroke::new(1.3, color);
+    let pt = ui.painter();
+    let r = (rect.width() * 0.28).max(4.5);
+    match icon {
+        "diamond" => {
+            pt.add(egui::Shape::closed_line(vec![c + vec2(0.0, -r), c + vec2(r, 0.0), c + vec2(0.0, r), c + vec2(-r, 0.0)], s));
+        }
+        "code" => {
+            pt.add(egui::Shape::line(vec![c + vec2(-r * 0.4, -r * 0.6), c + vec2(-r * 0.9, 0.0), c + vec2(-r * 0.4, r * 0.6)], s));
+            pt.add(egui::Shape::line(vec![c + vec2(r * 0.4, -r * 0.6), c + vec2(r * 0.9, 0.0), c + vec2(r * 0.4, r * 0.6)], s));
+        }
+        "terminal" => {
+            pt.add(egui::Shape::line(vec![c + vec2(-r * 0.7, -r * 0.5), c + vec2(-r * 0.1, 0.0), c + vec2(-r * 0.7, r * 0.5)], s));
+            pt.line_segment([c + vec2(r * 0.1, r * 0.5), c + vec2(r * 0.8, r * 0.5)], s);
+        }
+        "box" => {
+            pt.rect_stroke(egui::Rect::from_center_size(c, vec2(r * 1.6, r * 1.4)), 2.0, s, StrokeKind::Middle);
+            pt.line_segment([c + vec2(-r * 0.8, -r * 0.1), c + vec2(r * 0.8, -r * 0.1)], s);
+        }
+        "star" => {
+            let pts: Vec<egui::Pos2> = (0..10)
+                .map(|k| {
+                    let ang = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
+                    let rad = if k % 2 == 0 { r } else { r * 0.45 };
+                    c + vec2(ang.cos() * rad, ang.sin() * rad)
+                })
+                .collect();
+            pt.add(egui::Shape::closed_line(pts, s));
+        }
+        "bolt" => {
+            pt.add(egui::Shape::line(vec![c + vec2(r * 0.2, -r), c + vec2(-r * 0.4, 0.5), c + vec2(r * 0.4, -0.5), c + vec2(-r * 0.2, r)], s));
+        }
+        "globe" => {
+            pt.circle_stroke(c, r * 0.88, s);
+            pt.line_segment([c + vec2(-r * 0.88, 0.0), c + vec2(r * 0.88, 0.0)], s);
+            pt.line_segment([c + vec2(0.0, -r * 0.88), c + vec2(0.0, r * 0.88)], s);
+        }
+        _ => {
+            // Default: folder silhouette
+            pt.add(egui::Shape::closed_line(
+                vec![
+                    c + vec2(-r, -r * 0.65),
+                    c + vec2(-r * 0.2, -r * 0.65),
+                    c + vec2(0.0, -r * 0.35),
+                    c + vec2(r, -r * 0.35),
+                    c + vec2(r, r * 0.72),
+                    c + vec2(-r, r * 0.72),
+                ],
+                s,
+            ));
+        }
+    }
+}
+
+fn paint_pin_mark(ui: &egui::Ui, c: egui::Pos2, color: Color32) {
+    let s = Stroke::new(1.2, color);
+    let r = 4.2;
+    ui.painter().add(egui::Shape::closed_line(
+        vec![c + vec2(0.0, -r), c + vec2(r, 0.0), c + vec2(0.0, r), c + vec2(-r, 0.0)],
+        s,
+    ));
+}
+
 struct App {
     cfg: Config,
     /// The config file as loaded, so `save` only writes what this window changed.
@@ -1036,18 +1327,15 @@ struct App {
     cwd: String,
     folder: String,
     profile: profiles::Bar,
-    folder_choice: usize,
-    custom_folder: String,
     running: (std::time::Instant, bool),
     logo: Option<egui::TextureHandle>,
-    folders: Vec<String>,
     err: String,
     claude_list: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
     release_rx: Option<mpsc::Receiver<Result<String, String>>>,
     /// Latest GitHub release tag, once the background check is back (or from the cached one).
     latest: Option<Result<String, String>>,
-    /// Plans of Antigravity accounts saved before plans were recorded: (email, plan id).
-    plans: Option<mpsc::Receiver<Vec<(String, String)>>>,
+    /// Plans and model lists of Antigravity accounts missing either: `(email, plan, models)`.
+    plans: Option<mpsc::Receiver<Vec<(String, Option<String>, Option<Vec<String>>)>>>,
     out: Arc<Mutex<Option<Launch>>>,
 }
 
@@ -1080,7 +1368,11 @@ fn selector_text(provider: &str, model: &str, claude: &[String], providers: &[Pr
     if provider.is_empty() && model.is_empty() {
         return "Default".into();
     }
-    let offered = claude.iter().any(|m| m == model) as usize + providers.iter().filter(|p| p.models.iter().chain(&p.custom).any(|m| m == model)).count();
+    let offered = claude.iter().any(|m| m == model) as usize
+        + providers
+            .iter()
+            .filter(|p| p.models.iter().chain(&p.custom).any(|m| m == model) || (p.antigravity && antigravity::is_effort_base(&p.models, model)))
+            .count();
     if offered < 2 {
         return model.into();
     }
@@ -1107,26 +1399,35 @@ impl App {
             });
             (claude_list, release_rx) = (Some(rx), Some(rrx));
         }
-        // Accounts added before plans were recorded learn theirs in the background (it orders the rotation).
-        let unknown: Vec<antigravity::Account> = cfg.providers.iter().filter(|p| p.antigravity).flat_map(|p| p.accounts.iter()).filter(|a| a.plan.is_empty()).cloned().collect();
+        // Accounts missing a plan or scanned model list learn them in the background (orders & scopes routing).
+        let unknown: Vec<antigravity::Account> = cfg
+            .providers
+            .iter()
+            .filter(|p| p.antigravity)
+            .flat_map(|p| p.accounts.iter())
+            .filter(|a| !a.disabled && (a.plan.is_empty() || a.models.is_empty()))
+            .cloned()
+            .collect();
         let plans = (!unknown.is_empty()).then(|| {
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
-                let _ = tx.send(unknown.iter().filter_map(|a| antigravity::plan_of(a).ok().map(|p| (a.email.clone(), p))).collect());
+                let found = std::thread::scope(|s| {
+                    let jobs: Vec<_> = unknown.iter().map(|a| (a.email.clone(), s.spawn(move || antigravity::inspect_missing(a)))).collect();
+                    jobs.into_iter()
+                        .filter_map(|(email, h)| h.join().ok().and_then(Result::ok).map(|(plan, models)| (email, plan, models)))
+                        .collect()
+                });
+                let _ = tx.send(found);
             });
             rx
         });
         let latest = fresh.then(|| if cfg.latest.is_empty() { Err("the last check failed; trying again later".to_string()) } else { Ok(cfg.latest.clone()) });
-        // Start in the invoking terminal's directory; the last workspace is one click away.
-        let folders = cfg.recents.clone();
+        // Start with the current working directory pre-selected at the top of Projects.
         Self {
             folder: cwd.clone(),
-            custom_folder: cwd.clone(),
             profile: Default::default(),
-            folder_choice: 0,
             running: (std::time::Instant::now(), live::running()),
             logo: None,
-            folders,
             cfg,
             loaded,
             disk: Disk::new(),
@@ -1152,14 +1453,21 @@ impl App {
             };
             let p = &self.cfg.providers[i];
             let name = providers::label(&p.name);
+            let clean_model = bare_id(model).split('[').next().unwrap_or("").trim().to_string();
             match () {
                 _ if p.disabled => Some((format!("“{name}” is turned off."), true)),
                 _ if model.trim().is_empty() => Some((format!("{what} needs a model on {name}."), false)),
+                _ if common::is_disabled_model(&clean_model) => Some((format!("“{name}”: model “{clean_model}” is disabled."), false)),
                 _ if p.antigravity && p.accounts.is_empty() => Some((format!("“{name}” needs at least one Google account."), true)),
                 _ if p.antigravity && p.accounts.iter().all(|a| a.disabled) => Some((format!("“{name}” has every Google account turned off."), true)),
+                _ if p.antigravity && !antigravity::any_enabled_supports(&p.accounts, &clean_model) => {
+                    Some((format!("“{name}”: no enabled Google account supports “{clean_model}”."), true))
+                }
                 _ if p.chatgpt && p.chatgpt_accounts.is_empty() => Some((format!("“{name}” needs a signed-in Codex account."), true)),
                 _ if p.chatgpt && p.chatgpt_accounts.iter().all(|a| a.disabled) => Some((format!("“{name}” has every account turned off."), true)),
-                _ if p.chatgpt && !p.chatgpt_accounts.iter().any(|a| a.usable() && a.runs(p.gpt_legacy())) => Some((format!("“{name}”: no account can run in this mode (plan usage granted, signed in); sign in again in Settings."), true)),
+                _ if p.chatgpt && !p.chatgpt_accounts.iter().any(|a| a.usable() && !chatgpt::account_needs_signin(a)) => {
+                    Some((format!("“{name}”: no enabled account has a valid sign-in for its selected route; check Settings → Codex."), true))
+                }
                 _ if p.ollama => p.key.trim().is_empty().then(|| (format!("“{name}” needs an Ollama Cloud API key."), true)),
                 _ if p.is_opencode() => {
                     if p.url.trim().is_empty() { Some((format!("“{name}” needs a URL."), true)) }
@@ -1175,7 +1483,7 @@ impl App {
                         None
                     }
                 }
-                _ if p.kiro => (p.key.trim().is_empty() && !kiro::cli_db().is_file()).then(|| (format!("“{name}” needs Kiro CLI signed in (`kiro-cli login`) or a Kiro API key."), true)),
+                _ if p.kiro => (p.key.trim().is_empty() && !p.kiro_accounts.iter().any(|a| !a.disabled)).then(|| (format!("“{name}” needs at least one Kiro account (Settings → Kiro)."), true)),
                 _ if !p.antigravity && !p.chatgpt && !p.gemini_web && (p.url.trim().is_empty() || p.key.trim().is_empty()) => Some((format!("“{name}” needs a URL and a key."), true)),
                 _ => None,
             }
@@ -1198,11 +1506,35 @@ impl App {
             }
             return;
         }
-        self.cfg.recents.retain(|f| *f != self.folder);
+        let claude_args = match orchestrator::launch_args(&self.cfg, &forwarded_args()) {
+            Ok(args) => args,
+            Err(error) => {
+                self.err = error;
+                return;
+            }
+        };
+        self.cfg.recents.retain(|f| !same_folder(f, &self.folder));
         self.cfg.recents.insert(0, self.folder.clone());
         self.cfg.recents.truncate(12);
+        ensure_project(&mut self.cfg.projects, &self.folder);
+        normalize_spoofing(&mut self.cfg.tiers, &self.cfg.claude_models);
         let (tiers, providers, claude_models) = (self.cfg.tiers.clone(), self.cfg.providers.clone(), self.cfg.claude_models.clone());
-        *self.out.lock().unwrap() = Some(Launch { tiers, providers, claude_models, claude_off: self.cfg.claude_off, folder: self.folder.clone(), bypass: self.cfg.bypass, fail_on_limit: self.cfg.fail_on_limit, no_paid_fallback: self.cfg.no_paid_fallback, compress_tool_results: self.cfg.compress_tool_results, compact_window: self.cfg.compact_window, hold_hours: self.cfg.hold_hours });
+        *self.out.lock().unwrap() = Some(Launch {
+            tiers,
+            providers,
+            claude_models,
+            claude_off: self.cfg.claude_off,
+            folder: self.folder.clone(),
+            bypass: self.cfg.bypass,
+            claude_args,
+            fail_on_limit: self.cfg.fail_on_limit,
+            no_paid_fallback: self.cfg.no_paid_fallback,
+            compress_tool_results: self.cfg.compress_tool_results,
+            compact_window: self.cfg.compact_window,
+            hold_hours: self.cfg.hold_hours,
+            no_effort_models: self.cfg.no_effort_models.clone(),
+            https_proxy: self.cfg.https_proxy,
+        });
         ui.send_viewport_cmd(ViewportCommand::Close);
     }
 
@@ -1256,65 +1588,132 @@ impl App {
                 ui.label(RichText::new("Bypass Permission").size(14.0));
             });
         });
-        ui.add_space(8.0);
-        ui.label(RichText::new("Folders").size(13.0));
-        ui.add_space(2.0);
-        let previous = self.folders.first().filter(|f| Path::new(f).is_dir()).cloned();
-        let name = |path: &str| Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.into());
-        let choices = [
-            format!("Current location\n/{}", name(&self.cwd)),
-            previous.as_ref().map_or_else(|| "Previous workspace\nNone yet".into(), |f| format!("Previous workspace\n/{}", name(f))),
-            "Custom".into(),
-        ];
-        ui.vertical_centered(|ui| {
-            let before = self.folder_choice;
-            let items = [(0, choices[0].as_str()), (1, choices[1].as_str()), (2, choices[2].as_str())];
-            if usage::segmented_full_width(ui, &mut self.folder_choice, &items) {
-                if self.folder_choice == 1 && previous.is_none() {
-                    self.folder_choice = before;
-                } else {
-                    self.err.clear();
-                }
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center), |ui| {
+            if switch(ui, &mut self.cfg.orchestrator_enabled, "").on_hover_text("Use the custom prompt and role models set in Settings.").changed() {
+                self.err.clear();
             }
-        }).response.on_hover_text(match self.folder_choice {
-            1 => previous.as_deref().unwrap_or("No previous workspace"),
-            2 => "Select a recent folder or browse for another",
-            _ => &self.cwd,
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.label(RichText::new("Intelligence orchestrator").size(14.0));
+            });
         });
-        if self.folder_choice == 2 {
-            ui.add_space(6.0);
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
-                if ui.add_sized([82.0, 30.0], egui::Button::new("Browse")).clicked() {
-                    if let Some(d) = rfd::FileDialog::new().set_parent(frame).set_directory(&self.custom_folder).pick_folder() {
-                        self.custom_folder = d.display().to_string();
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
+            let options = orchestrator::Effort::OPTIONS;
+            let label = options.iter().find(|(effort, _)| *effort == self.cfg.effort).map_or("Default", |(_, label)| *label);
+            egui::ComboBox::from_id_salt("default-effort").width(112.0).selected_text(label).show_ui(ui, |ui| {
+                for (effort, label) in options {
+                    ui.selectable_value(&mut self.cfg.effort, effort, label);
+                }
+            });
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.label(RichText::new("Default effort").size(14.0));
+            });
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Projects").size(13.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let browse = egui::Button::new(RichText::new("Browse…").size(11.5).color(p.muted))
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(6.0);
+                if ui.add(browse).clicked() {
+                    let start = Path::new(&self.folder).exists().then_some(self.folder.as_str()).unwrap_or(&self.cwd);
+                    if let Some(d) = rfd::FileDialog::new().set_parent(frame).set_directory(start).pick_folder() {
+                        let picked = d.display().to_string();
+                        self.cfg.recents.retain(|f| !same_folder(f, &picked));
+                        self.cfg.recents.insert(0, picked.clone());
+                        ensure_project(&mut self.cfg.projects, &picked);
+                        self.folder = picked;
                         self.err.clear();
                     }
                 }
-                let mut folders = self.folders.clone();
-                for folder in [&self.cwd, &self.custom_folder] {
-                    if !folders.contains(folder) {
-                        folders.push(folder.clone());
-                    }
-                }
-                ui.spacing_mut().interact_size.y = 30.0;
-                egui::ComboBox::from_id_salt("custom-folder")
-                    .width(ui.available_width())
-                    .truncate()
-                    .selected_text(&self.custom_folder)
-                    .show_ui(ui, |ui| {
-                        for folder in folders {
-                            if ui.selectable_value(&mut self.custom_folder, folder.clone(), &folder).changed() {
+            });
+        });
+        ui.add_space(4.0);
+        let projects = ordered_projects(&self.cfg, &self.cwd);
+        egui::Frame::NONE
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::same(5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("launcher-projects")
+                    .max_height(152.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        for entry in &projects {
+                            let selected = same_folder(&self.folder, &entry.path);
+                            let w = ui.available_width();
+                            let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+                            let proj_color = hex(entry.color);
+                            if selected {
+                                ui.painter().rect(
+                                    rect,
+                                    7.0,
+                                    proj_color.gamma_multiply(0.14),
+                                    Stroke::new(1.0, proj_color.gamma_multiply(0.65)),
+                                    StrokeKind::Inside,
+                                );
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(rect, 7.0, p.hover);
+                            }
+                            let icon_rect = egui::Rect::from_center_size(
+                                egui::pos2(rect.left() + 18.0, rect.center().y),
+                                vec2(22.0, 22.0),
+                            );
+                            paint_project_badge(ui, icon_rect, &entry.icon, entry.color);
+
+                            let path_galley = ui.painter().layout_no_wrap(
+                                entry.short_path.clone(),
+                                FontId::proportional(11.5),
+                                p.subtle,
+                            );
+                            let path_right = rect.right() - 10.0;
+                            ui.painter().galley(
+                                egui::pos2(path_right - path_galley.size().x, rect.center().y - path_galley.size().y / 2.0),
+                                path_galley.clone(),
+                                p.subtle,
+                            );
+                            let right_reserve = path_galley.size().x + if entry.pinned { 30.0 } else { 18.0 };
+                            if entry.pinned {
+                                paint_pin_mark(
+                                    ui,
+                                    egui::pos2(path_right - path_galley.size().x - 12.0, rect.center().y),
+                                    if selected { proj_color } else { p.muted },
+                                );
+                            }
+                            let name_left = icon_rect.right() + 10.0;
+                            let name_max_x = (rect.right() - right_reserve).max(name_left + 40.0);
+                            let clip = egui::Rect::from_min_max(
+                                egui::pos2(name_left, rect.top()),
+                                egui::pos2(name_max_x, rect.bottom()),
+                            );
+                            let name_font = if selected {
+                                FontId::proportional(13.0)
+                            } else {
+                                FontId::proportional(13.0)
+                            };
+                            ui.painter().with_clip_rect(clip).text(
+                                egui::pos2(name_left, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &entry.display_name,
+                                name_font,
+                                if selected { p.fg } else { p.muted },
+                            );
+                            let tip = entry.path.clone();
+                            if resp.on_hover_text(tip).clicked() {
+                                self.folder = entry.path.clone();
                                 self.err.clear();
                             }
                         }
+                        if projects.is_empty() {
+                            ui.label(RichText::new("No project folders yet. Use Browse…").size(12.0).color(p.subtle));
+                        }
                     });
             });
-        }
-        self.folder = match self.folder_choice {
-            1 => previous.unwrap_or_else(|| self.cwd.clone()),
-            2 => self.custom_folder.clone(),
-            _ => self.cwd.clone(),
-        };
         if !self.err.is_empty() {
             ui.add_space(8.0);
             ui.label(RichText::new(&self.err).size(12.0).color(p.danger));
@@ -1354,15 +1753,28 @@ impl eframe::App for App {
         }
         if let Some(found) = self.plans.as_ref().and_then(|rx| rx.try_recv().ok()) {
             // `merged` works per top-level field, so a stale `providers` copy would overwrite what Settings saved
-            // meanwhile: start from the file, apply the plans, and save now instead of on Drop.
+            // meanwhile: start from the file, apply the plans/models, and save now instead of on Drop.
             if let Some((cfg, loaded)) = reload(&self.cfg, &self.loaded) {
                 (self.cfg, self.loaded) = (cfg, loaded);
             }
             let mut changed = false;
-            for a in self.cfg.providers.iter_mut().flat_map(|p| p.accounts.iter_mut()) {
-                if let Some((_, plan)) = found.iter().find(|(e, _)| *e == a.email) {
-                    changed |= a.plan != *plan;
-                    a.plan = plan.clone();
+            if let Some(p) = self.cfg.providers.iter_mut().find(|p| p.antigravity) {
+                let mut models_updated = false;
+                for (email, plan, models) in &found {
+                    if let Some(a) = p.accounts.iter_mut().find(|a| a.email == *email) {
+                        if let Some(plan) = plan.as_ref().filter(|pl| !pl.is_empty() && a.plan != **pl) {
+                            a.plan = plan.clone();
+                            changed = true;
+                        }
+                        if let Some(models) = models.as_ref().filter(|m| !m.is_empty() && a.models != **m) {
+                            a.models = models.clone();
+                            models_updated = true;
+                            changed = true;
+                        }
+                    }
+                }
+                if models_updated {
+                    antigravity::sync_provider_models(&mut p.models, &p.accounts);
                 }
             }
             if changed {
@@ -1386,12 +1798,13 @@ impl eframe::App for App {
                 (self.cfg, self.loaded) = (cfg, loaded);
             }
         }
-        if !self.profile.active() && ui.input(|i| i.key_pressed(Key::Escape)) {
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
+        if !popup_open && !self.profile.active() && ui.input(|i| i.key_pressed(Key::Escape)) {
             self.cancel();
         }
         window(ui, |ui| self.launch_tab(ui, frame));
         let typing = ui.ctx().egui_wants_keyboard_input();
-        if !typing && !self.profile.active() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        if !popup_open && !typing && !self.profile.active() && ui.input(|i| i.key_pressed(Key::Enter)) {
             self.launch(ui);
         }
     }
@@ -1429,12 +1842,13 @@ struct TierEditor {
 /// Left of each row's number: room for the route tree.
 const GUTTER: f32 = 12.0;
 
-/// One dropdown entry: the (provider, model) it picks, its text, and a tag on the right.
+/// One dropdown entry: the (provider, model) it picks, its text, a tag on the right, and an optional hover tip.
 struct Choice {
     provider: String,
     model: String,
     text: String,
-    tag: &'static str,
+    tag: String,
+    tip: String,
 }
 
 impl TierEditor {
@@ -1461,32 +1875,28 @@ impl TierEditor {
         let tiers = &mut cfg.tiers;
         let mut saved: Vec<(String, String)> = Vec::new();
         for (t, (tier, _, env)) in TIERS.iter().enumerate() {
-            ui.label(RichText::new(*tier).size(13.0).color(p.muted).strong()).on_hover_text(*env);
+            ui.label(RichText::new(*tier).size(settings::type_scale::LABEL).color(p.muted).strong()).on_hover_text(*env);
             ui.add_space(6.0);
             let family: Vec<String> = claude.iter().filter(|m| m.contains(TIERS[t].1)).cloned().collect();
             let r = &mut tiers[t];
+            if r.provider.is_empty() {
+                r.claude_as.clear();
+            } else if r.claude_as.is_empty() || (!family.is_empty() && !family.contains(&r.claude_as)) {
+                r.claude_as = family.first().cloned().unwrap_or_default();
+            }
             settings::group(ui, |ui, g| {
-                // Spoofing, when the model isn't a Claude one already.
-                if !r.provider.is_empty() {
-                    g.setting(ui, "Spoofing", "Claude Code treats this tier as the Claude model you pick (context window, thinking) and sends the real id via modelOverrides.", |ui| {
-                        let mut on = !r.claude_as.is_empty();
-                        if switch(ui, &mut on, "").changed() {
-                            r.claude_as = if on { family.first().cloned().unwrap_or_default() } else { String::new() };
-                        }
-                    });
-                }
                 let w = |ui: &egui::Ui, buttons: f32| ui.available_width() - buttons * (28.0 + ui.spacing().item_spacing.x) - 16.0 - ui.spacing().item_spacing.x - 2.0;
                 if !r.provider.is_empty() && !r.claude_as.is_empty() {
                     g.item(ui, |ui| {
                         let shown = self.selector(ui, t, SPOOF_ROW, "=", w(ui, 0.0), &r.claude_as.clone(), false);
                         if let Some(rect) = shown.filter(|_| self.pick == Some((t, SPOOF_ROW))) {
-                            let choices: Vec<Choice> = family.iter().map(|m| Choice { provider: String::new(), model: m.clone(), text: m.clone(), tag: "" }).collect();
+                            let choices: Vec<Choice> = family.iter().map(|m| Choice { provider: String::new(), model: m.clone(), text: m.clone(), tag: String::new(), tip: String::new() }).collect();
                             if let Some(c) = self.dropdown(ui, rect, &[(OFFICIAL.to_string(), choices)], ("", &r.claude_as.clone())) {
                                 r.claude_as = c.model;
                             }
                         }
                         if names[t] != r.claude_as {
-                            ui.label(RichText::new(format!("{} already stands for another tier; this one keeps its real id.", r.claude_as)).size(11.5).color(p.danger));
+                            ui.label(RichText::new(format!("{} already stands for another tier; this one keeps its real id.", r.claude_as)).size(settings::type_scale::CAPTION).color(p.danger));
                         }
                     });
                 }
@@ -1548,13 +1958,18 @@ impl TierEditor {
                     self.pick = None;
                 }
                 (r.provider, r.model) = chain[0].clone();
+                if r.provider.is_empty() {
+                    r.claude_as.clear();
+                } else if r.claude_as.is_empty() || (!family.is_empty() && !family.contains(&r.claude_as)) {
+                    r.claude_as = family.first().cloned().unwrap_or_default();
+                }
                 r.fallbacks = chain[1..].iter().map(|(provider, model)| Fallback { provider: provider.clone(), model: model.clone() }).collect();
             });
         }
-        // A typed id stays on offer under its provider.
+        // A typed id stays on offer under its provider (grouped Antigravity base models are derived virtually).
         for (provider, model) in saved {
             if let Some(p) = cfg.providers.iter_mut().find(|p| p.name == provider) {
-                if !p.models.contains(&model) && !p.custom.contains(&model) {
+                if !p.models.contains(&model) && !p.custom.contains(&model) && !(p.antigravity && antigravity::is_effort_base(&p.models, &model)) {
                     p.custom.push(model);
                 }
             }
@@ -1658,7 +2073,7 @@ impl TierEditor {
                     settings::style(ui);
                     ui.visuals_mut().extreme_bg_color = p.item;
                     ui.set_width(anchor.width() - 16.0);
-                    let te = ui.add(TextEdit::singleline(&mut self.query).hint_text("Search for models, or type an id").desired_width(f32::INFINITY));
+                    let te = ui.add(TextEdit::singleline(&mut self.query).margin(crate::INPUT_PADDING).hint_text("Search for models, or type an id").desired_width(f32::INFINITY));
                     if self.focus {
                         te.request_focus();
                         self.focus = false;
@@ -1678,10 +2093,16 @@ impl TierEditor {
                             for c in shown {
                                 first.get_or_insert(c);
                                 let checked = (c.provider.as_str(), c.model.as_str()) == cur;
-                                let row = pick_row(ui, checked, &c.text, !c.model.is_empty(), c.tag);
-                                let row = if c.text != c.model && !c.model.is_empty() { row.on_hover_text(&c.model) } else { row };
+                                let row = pick_row(ui, checked, &c.text, !c.model.is_empty(), &c.tag);
+                                let hover = match (c.text != c.model && !c.model.is_empty(), !c.tip.is_empty()) {
+                                    (true, true) => format!("{}\n{}", c.model, c.tip),
+                                    (true, false) => c.model.clone(),
+                                    (false, true) => c.tip.clone(),
+                                    (false, false) => String::new(),
+                                };
+                                let row = if hover.is_empty() { row } else { row.on_hover_text(hover) };
                                 if row.clicked() {
-                                    chosen = Some(Choice { provider: c.provider.clone(), model: c.model.clone(), text: String::new(), tag: "" });
+                                    chosen = Some(Choice { provider: c.provider.clone(), model: c.model.clone(), text: String::new(), tag: String::new(), tip: String::new() });
                                 }
                             }
                         }
@@ -1690,7 +2111,7 @@ impl TierEditor {
                         }
                     });
                     if enter && chosen.is_none() {
-                        chosen = first.map(|c| Choice { provider: c.provider.clone(), model: c.model.clone(), text: String::new(), tag: "" });
+                        chosen = first.map(|c| Choice { provider: c.provider.clone(), model: c.model.clone(), text: String::new(), tag: String::new(), tip: String::new() });
                     }
                 });
             });
@@ -1732,17 +2153,65 @@ fn model_groups(providers: &[Provider], typed_and_claude: &(String, Vec<String>)
     let (typed, claude) = typed_and_claude;
     let mut groups = vec![(
         OFFICIAL.to_string(),
-        std::iter::once(Choice { provider: String::new(), model: String::new(), text: "Default".into(), tag: "" })
-            .chain(claude.iter().filter(|_| !claude_off).map(|m| Choice { provider: String::new(), model: m.clone(), text: m.clone(), tag: "" }))
+        std::iter::once(Choice { provider: String::new(), model: String::new(), text: "Default".into(), tag: String::new(), tip: String::new() })
+            .chain(claude.iter().filter(|m| !claude_off && !common::is_disabled_model(m)).map(|m| Choice { provider: String::new(), model: m.clone(), text: m.clone(), tag: String::new(), tip: String::new() }))
             .collect(),
     )];
     for p in providers.iter().filter(|p| !p.disabled) {
         // ChatGPT models show their display name; the slug is on hover.
         let shown = |m: &String| p.chatgpt_models.iter().find(|x| x.slug == *m).map(|x| x.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| m.clone());
-        let mut choices: Vec<Choice> = p.models.iter().map(|m| Choice { provider: p.name.clone(), model: m.clone(), text: shown(m), tag: if free(p, m) { FREE } else { "" } }).collect();
-        choices.extend(p.custom.iter().filter(|c| !p.models.contains(c)).map(|m| Choice { provider: p.name.clone(), model: m.clone(), text: m.clone(), tag: if free(p, m) { FREE } else { "saved" } }));
-        if !typed.is_empty() && !p.models.contains(typed) && !p.custom.contains(typed) {
-            choices.push(Choice { provider: p.name.clone(), model: typed.clone(), text: format!("Use “{typed}”"), tag: "custom" });
+        let is_ag_effort_base = |id: &str| p.antigravity && antigravity::is_effort_base(&p.models, id);
+        let effort_map: std::collections::HashMap<String, Vec<(&'static str, String)>> = if p.antigravity {
+            antigravity::effort_groups(&p.models).into_iter().collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+        let listed: Vec<String> = if p.antigravity && !effort_map.is_empty() {
+            let mut all = p.models.clone();
+            all.extend(effort_map.keys().cloned());
+            all.retain(|m| !common::is_disabled_model(m));
+            all.sort();
+            all.dedup();
+            all
+        } else {
+            p.models.iter().filter(|m| !common::is_disabled_model(m)).cloned().collect()
+        };
+        let mut choices: Vec<Choice> = listed
+            .iter()
+            .map(|m| {
+                let (tag, tip) = if let Some(variants) = effort_map.get(m) {
+                    antigravity::effort_group_badge(&p.accounts, m, variants)
+                } else if p.antigravity {
+                    antigravity::model_badge(&p.accounts, m)
+                } else if free(p, m) {
+                    (FREE.into(), String::new())
+                } else {
+                    (String::new(), String::new())
+                };
+                Choice { provider: p.name.clone(), model: m.clone(), text: shown(m), tag, tip }
+            })
+            .collect();
+        choices.extend(p.custom.iter().filter(|c| !common::is_disabled_model(c) && !p.models.contains(c) && !is_ag_effort_base(c)).map(|m| {
+            let (tag, tip) = if free(p, m) {
+                (FREE.into(), String::new())
+            } else if p.antigravity {
+                let (cov, tip) = antigravity::model_badge(&p.accounts, m);
+                let tag = if cov.is_empty() { "saved".into() } else { cov };
+                let tip = if tip.is_empty() { "Saved custom id".into() } else { tip };
+                (tag, tip)
+            } else {
+                ("saved".into(), String::new())
+            };
+            Choice { provider: p.name.clone(), model: m.clone(), text: m.clone(), tag, tip }
+        }));
+        if !typed.is_empty() && !common::is_disabled_model(typed) && !p.models.contains(typed) && !p.custom.contains(typed) && !is_ag_effort_base(typed) {
+            let (tag, tip) = if p.antigravity {
+                let (_, tip) = antigravity::model_badge(&p.accounts, typed);
+                ("custom".into(), tip)
+            } else {
+                ("custom".into(), String::new())
+            };
+            choices.push(Choice { provider: p.name.clone(), model: typed.clone(), text: format!("Use “{typed}”"), tag, tip });
         }
         groups.push((p.name.clone(), choices));
     }
@@ -1763,7 +2232,12 @@ fn headless() -> bool {
         && (std::env::var_os("CCAT_NO_GUI").is_some() || (std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none()))
 }
 
+fn forwarded_args() -> Vec<std::ffi::OsString> {
+    std::env::args_os().skip(1).collect()
+}
+
 fn main() {
+    let _ = usage::exe_path(); // remembered before an install can rename this exe
     // Everything else is forwarded to claude, so these are the only flags ccat keeps for itself
     // (the usage and settings ones are internal: the tray helper and its windows).
     match std::env::args().nth(1).as_deref() {
@@ -1775,29 +2249,7 @@ fn main() {
             return usage::run_popup((at(2), at(3)));
         }
         Some(usage::SETTINGS_FLAG) => {
-            // A machine named here: the window works on that machine's settings (see `remote`).
-            if let Some(name) = std::env::var(remote::MACHINE_ENV).ok().filter(|n| !n.is_empty()) {
-                if let Err(e) = remote::attach(&name) {
-                    return eprintln!("ccat: {e}");
-                }
-            }
             return settings::run(std::env::args().nth(2));
-        }
-        Some(agent::FLAG) => return agent::run(std::env::args().nth(2)),
-        Some(remote::FORWARD_FLAG) => {
-            let port = std::env::args().nth(3).and_then(|p| p.parse().ok()).unwrap_or(2222);
-            if let Err(e) = remote::forward(&std::env::args().nth(2).unwrap_or_default(), port) {
-                eprintln!("ccat: {e}");
-                std::process::exit(1);
-            }
-            return;
-        }
-        Some(remote::TUNNEL_FLAG) => {
-            if let Err(e) = remote::tunnel(&std::env::args().nth(2).unwrap_or_default()) {
-                eprintln!("ccat: {e}");
-                std::process::exit(1);
-            }
-            return;
         }
         _ => usage::ensure_tray(),
     }
@@ -1806,7 +2258,26 @@ fn main() {
     if headless() {
         let (cfg, _) = load();
         let (tiers, providers, claude_models) = (cfg.tiers.clone(), cfg.providers.clone(), cfg.claude_models.clone());
-        let launch = Launch { tiers, providers, claude_models, claude_off: cfg.claude_off, folder: cwd.clone(), bypass: cfg.bypass, fail_on_limit: cfg.fail_on_limit, no_paid_fallback: cfg.no_paid_fallback, compress_tool_results: cfg.compress_tool_results, compact_window: cfg.compact_window, hold_hours: cfg.hold_hours };
+        let claude_args = orchestrator::launch_args(&cfg, &forwarded_args()).unwrap_or_else(|error| {
+            eprintln!("ccat: {error}");
+            std::process::exit(1);
+        });
+        let launch = Launch {
+            tiers,
+            providers,
+            claude_models,
+            claude_off: cfg.claude_off,
+            folder: cwd.clone(),
+            bypass: cfg.bypass,
+            claude_args,
+            fail_on_limit: cfg.fail_on_limit,
+            no_paid_fallback: cfg.no_paid_fallback,
+            compress_tool_results: cfg.compress_tool_results,
+            compact_window: cfg.compact_window,
+            hold_hours: cfg.hold_hours,
+            no_effort_models: cfg.no_effort_models.clone(),
+            https_proxy: cfg.https_proxy,
+        };
         usage::spawn_refresher();
         return run_claude(launch, &cwd);
     }
@@ -1817,7 +2288,7 @@ fn main() {
             .with_icon(app_icon())
             .with_decorations(false) // titlebar is drawn by App::titlebar
             .with_resizable(false)
-            .with_inner_size([400.0, 300.0]),
+            .with_inner_size([420.0, 420.0]),
         centered: true,
         ..Default::default()
     };
@@ -1860,6 +2331,9 @@ fn target(provider: &str, model: &str, providers: &[Provider], claude_models: &[
     let openai = providers.iter().any(|p| p.name == provider && (p.openai || p.is_opencode()));
     let model = if openai { model.trim().to_string() } else { bare_id(model) };
     let model = model.split('[').next().unwrap_or("").trim().to_string();
+    if common::is_disabled_model(&model) {
+        return None;
+    }
     if provider.is_empty() {
         // Claude Code's pick: the Claude name it sends, unless the tier sends a name only ccat knows (it ran on
         // another provider at launch); then the newest Claude model of the tier's family.
@@ -1873,16 +2347,19 @@ fn target(provider: &str, model: &str, providers: &[Provider], claude_models: &[
     let p = providers.iter().find(|p| p.name == provider)?;
     match () {
         _ if p.disabled || model.is_empty() => None,
-        _ if p.antigravity && p.accounts.iter().all(|a| a.disabled) => None,
+        _ if p.antigravity && (p.accounts.iter().all(|a| a.disabled) || !antigravity::any_enabled_supports(&p.accounts, &model)) => None,
         _ if p.antigravity => Some((proxy::Upstream::Antigravity, model)),
-        _ if p.chatgpt => p.chatgpt_accounts.iter().any(|a| a.usable() && a.runs(p.gpt_legacy())).then_some((proxy::Upstream::ChatGPT, model)),
+        _ if p.chatgpt => p.chatgpt_accounts.iter().any(|a| a.usable()).then_some((proxy::Upstream::ChatGPT, model)),
         _ if p.ollama => (!p.key.trim().is_empty()).then(|| (proxy::Upstream::Ollama { url: p.url.clone(), key: p.key.trim().to_string() }, model)),
         _ if p.is_opencode() => (!p.url.trim().is_empty()).then(|| (proxy::Upstream::OpenAi { name: p.name.clone(), url: p.url.clone(), key: String::new(), free: true, egress: Some(p.opencode_egress.clone()) }, model)),
         _ if p.gemini_web => Some((proxy::Upstream::GeminiWeb, model)),
         // Kiro's ids carry dots (`claude-sonnet-4.6`) and are sent as listed.
         _ if p.kiro => {
-            let meta = p.kiro_models.iter().find(|m| m.id == model).cloned();
-            Some((proxy::Upstream::Kiro { key: p.key.trim().to_string(), meta }, model))
+            let has_acct = !p.key.trim().is_empty() || p.kiro_accounts.iter().any(|a| !a.disabled);
+            has_acct.then(|| {
+                let meta = p.kiro_models.iter().find(|m| m.id == model).cloned();
+                (proxy::Upstream::Kiro { key: p.key.trim().to_string(), meta }, model)
+            })
         }
         _ if p.url.trim().is_empty() || p.key.trim().is_empty() => None,
         _ if p.openai => Some((proxy::Upstream::OpenAi { name: p.name.clone(), url: p.url.clone(), key: p.key.trim().to_string(), free: false, egress: None }, model)),
@@ -1909,12 +2386,19 @@ fn retarget(routes: &mut [proxy::Route], tiers: &[Route; 4], providers: &[Provid
 /// Watches the config while a routed session runs: a model switched in ccat (Settings) reaches this
 /// session's next request, and a Google account signed in joins its pool.
 fn follow_config(px: &proxy::Proxy, no_claude: bool) {
-    let (routes, disabled, chatgpt, chatgpt_models, fail_on_limit, no_paid_fallback, compress_tool_results) = (px.routes.clone(), px.disabled.clone(), px.chatgpt.clone(), px.chatgpt_models.clone(), px.fail_on_limit.clone(), px.no_paid_fallback.clone(), px.compress_tool_results.clone());
+    let (routes, disabled, chatgpt, chatgpt_models, fail_on_limit, no_paid_fallback, compress_tool_results, no_effort_models) = (px.routes.clone(), px.disabled.clone(), px.chatgpt.clone(), px.chatgpt_models.clone(), px.fail_on_limit.clone(), px.no_paid_fallback.clone(), px.compress_tool_results.clone(), px.no_effort_models.clone());
     let stamp = || fs::metadata(config_path()).and_then(|m| m.modified()).ok();
+    let profiles_stamp = move || {
+        no_claude.then(|| fs::read_dir(profiles::dir()).ok().map(|d| d.flatten().filter_map(|e| e.metadata().and_then(|m| m.modified()).ok()).max())).flatten()
+    };
     let usage_stamp = || fs::metadata(config_path().with_file_name("usage.json")).and_then(|m| m.modified()).ok();
+    let flags_stamp = || fs::metadata(config_path().with_file_name("antigravity-flags.json")).and_then(|m| m.modified()).ok();
+    let retry_stamp = || fs::metadata(live::retry_path()).and_then(|m| m.modified()).ok();
     let px = px.clone();
+    let mut seen = stamp();
     std::thread::spawn(move || {
-        let (mut seen, mut usage_seen, mut beat) = (stamp(), None, 0u32);
+        let (mut prof_seen, mut usage_seen, mut flags_seen, mut beat) = (profiles_stamp(), None, flags_stamp(), 0u32);
+        let mut retry_seen = retry_stamp();
         loop {
             std::thread::sleep(Duration::from_secs(2));
             // A minute's heartbeat, so the usage window knows this session still runs.
@@ -1927,25 +2411,39 @@ fn follow_config(px: &proxy::Proxy, no_claude: bool) {
                 usage_seen = usage_stamp();
                 px.recheck(&usage::load_usage());
             }
-            if stamp() == seen {
+            // A flag cleared in Settings (or raised by another session), or Retry in the usage window: held requests try now.
+            if flags_stamp() != flags_seen || retry_stamp() != retry_seen {
+                (flags_seen, retry_seen) = (flags_stamp(), retry_stamp());
+                px.reload_flags();
+            }
+            let p_now = profiles_stamp();
+            let current = stamp();
+            if current == seen && p_now == prof_seen {
                 continue;
             }
-            seen = stamp();
+            seen = current;
+            prof_seen = p_now;
             // Read only: never move the user's config aside from a background thread.
             let Some(cfg) = fs::read_to_string(config_path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).map(from_raw) else { continue };
+            let tiers = if no_claude { gateway::tiers(&cfg) } else { cfg.tiers.clone() };
             let mut next = routes.read().unwrap().clone();
-            let bad = retarget(&mut next, &cfg.tiers, &cfg.providers, &cfg.claude_models, cfg.claude_off || no_claude);
+            let bad = retarget(&mut next, &tiers, &cfg.providers, &cfg.claude_models, cfg.claude_off || no_claude);
             *disabled.write().unwrap() = off_accounts(&cfg.providers);
             px.add_accounts(cfg.providers.iter().find(|p| p.antigravity).map_or(&[], |p| &p.accounts));
             let gpt = cfg.providers.iter().find(|p| p.chatgpt);
             *chatgpt.write().unwrap() = gpt.map(|p| p.chatgpt_accounts.clone()).unwrap_or_default();
             *chatgpt_models.write().unwrap() = gpt.map(|p| p.chatgpt_models.clone()).unwrap_or_default();
-            px.set_chatgpt_legacy(gpt.is_some_and(|p| p.gpt_legacy()));
-            fail_on_limit.store(cfg.fail_on_limit, std::sync::atomic::Ordering::Relaxed);
-            no_paid_fallback.store(cfg.no_paid_fallback, std::sync::atomic::Ordering::Relaxed);
+            px.set_ag_legacy(cfg.providers.iter().any(|p| p.antigravity && p.ag_legacy));
+            let kiro_accts = cfg.providers.iter().find(|p| p.kiro).map(|p| p.kiro_accounts.as_slice()).unwrap_or(&[]);
+            px.set_kiro_accounts(kiro_accts);
+            let hold_changed = fail_on_limit.swap(cfg.fail_on_limit, std::sync::atomic::Ordering::Relaxed) != cfg.fail_on_limit;
+            let paid_changed = no_paid_fallback.swap(cfg.no_paid_fallback, std::sync::atomic::Ordering::Relaxed) != cfg.no_paid_fallback;
             compress_tool_results.store(cfg.compress_tool_results, std::sync::atomic::Ordering::Relaxed);
+            *no_effort_models.write().unwrap() = effort_disabled_set(&cfg.no_effort_models);
+            let mut routes_changed = false;
             for (old, new) in routes.read().unwrap().iter().zip(&next) {
                 if (&old.upstream, &old.model, &old.fallbacks) != (&new.upstream, &new.model, &new.fallbacks) {
+                    routes_changed = true;
                     common::log(&format!("{} now runs {} on {:?}", old.tier, new.model, new.upstream)); // Debug names the provider, never its key
                 }
             }
@@ -1953,6 +2451,9 @@ fn follow_config(px: &proxy::Proxy, no_claude: bool) {
                 common::log(&format!("settings changed, but {} can't be served as set; kept as they were", bad.join(", ")));
             }
             *routes.write().unwrap() = next;
+            if routes_changed || hold_changed || paid_changed {
+                px.wake_held_requests();
+            }
         }
     });
 }
@@ -1971,21 +2472,39 @@ fn api_timeout(fail_on_limit: bool, hold_hours: u64) -> Option<String> {
 /// Starts the proxy on `routes` (already targeted) with the routing switches (wait out limits off, no paid fallback,
 /// compress tool output), and has it follow the config (see `follow_config`). `no_claude`: Claude fallbacks are
 /// dropped then and later (the gateway has no Claude Code login).
-fn start_proxy(providers: &[Provider], (fail_on_limit, no_paid_fallback, compress): (bool, bool, bool), routes: Vec<proxy::Route>, folder: PathBuf, no_claude: bool) -> std::io::Result<proxy::Proxy> {
+fn start_proxy(providers: &[Provider], (fail_on_limit, no_paid_fallback, compress): (bool, bool, bool), no_effort_models: &[String], routes: Vec<proxy::Route>, folder: PathBuf, no_claude: bool) -> std::io::Result<proxy::Proxy> {
     // Every account, used or not at launch: a tier can be switched to Antigravity while the session runs, and
     // an account turned on again joins (one signed in later joins too, see `follow_config`). Those turned off are
     // told to the pool, which skips them.
     let mut accounts = providers.iter().find(|p| p.antigravity).map(|p| p.accounts.clone()).unwrap_or_default();
-    // Launched before the launcher learned every plan: ask now, in parallel (it orders the rotation).
+    // Launched before the launcher learned every plan/model list: ask now, in parallel (it orders & scopes routing).
     std::thread::scope(|s| {
-        let asks: Vec<_> = accounts.iter_mut().filter(|a| a.plan.is_empty()).map(|a| s.spawn(move || a.plan = antigravity::plan_of(a).unwrap_or_default())).collect();
+        let asks: Vec<_> = accounts
+            .iter_mut()
+            .filter(|a| !a.disabled && (a.plan.is_empty() || a.models.is_empty()))
+            .map(|a| {
+                s.spawn(move || {
+                    if let Ok((plan, models)) = antigravity::inspect_missing(a) {
+                        if let Some(p) = plan {
+                            a.plan = p;
+                        }
+                        if let Some(m) = models {
+                            a.models = m;
+                        }
+                    }
+                })
+            })
+            .collect();
         asks.into_iter().for_each(|h| drop(h.join()));
     });
     let gpt = providers.iter().find(|p| p.chatgpt);
     let (gpt_accounts, gpt_models) = gpt.map(|p| (p.chatgpt_accounts.clone(), p.chatgpt_models.clone())).unwrap_or_default();
     let px = proxy::start(accounts, gpt_accounts, gpt_models, routes, folder)?;
     *px.disabled.write().unwrap() = off_accounts(providers);
-    px.set_chatgpt_legacy(gpt.is_some_and(|p| p.gpt_legacy()));
+    *px.no_effort_models.write().unwrap() = effort_disabled_set(no_effort_models);
+    px.set_ag_legacy(providers.iter().any(|p| p.antigravity && p.ag_legacy));
+    let kiro_accts = providers.iter().find(|p| p.kiro).map(|p| p.kiro_accounts.as_slice()).unwrap_or(&[]);
+    px.set_kiro_accounts(kiro_accts);
     px.fail_on_limit.store(fail_on_limit, std::sync::atomic::Ordering::Relaxed);
     px.no_paid_fallback.store(no_paid_fallback, std::sync::atomic::Ordering::Relaxed);
     px.compress_tool_results.store(compress, std::sync::atomic::Ordering::Relaxed);
@@ -1993,13 +2512,39 @@ fn start_proxy(providers: &[Provider], (fail_on_limit, no_paid_fallback, compres
     Ok(px)
 }
 
+fn ag_mcp_json(px: &proxy::Proxy) -> String {
+    serde_json::json!({ "mcpServers": { "antigravity": {
+        "type": "http", "url": format!("{}/mcp", px.url), "headers": { "Authorization": format!("Bearer {}", px.token) },
+    } } })
+    .to_string()
+}
+
+fn merged_no_proxy(existing: Option<&str>) -> String {
+    let mut items: Vec<String> = existing
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    for host in ["127.0.0.1", "localhost", "::1"] {
+        if !items.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+            items.push(host.to_string());
+        }
+    }
+    items.join(",")
+}
+
 fn prepare(l: &Launch, folder: &str) -> Result<Prepared, String> {
     let routed = routed(&l.tiers);
     let (names, overrides) = tier_names(&l.tiers, routed);
     let provider = |r: &Route| l.providers.iter().find(|p| !r.provider.is_empty() && p.name == r.provider);
     let uses_ag = l.tiers.iter().any(|r| provider(r).is_some_and(|p| p.antigravity));
+    let has_ag = l.providers.iter().any(|p| p.antigravity && !p.disabled && p.accounts.iter().any(|a| !a.disabled));
 
     let mut env: Vec<(&'static str, String)> = TIERS.iter().zip(&names).filter(|(_, n)| !n.is_empty()).map(|((_, _, var), n)| (*var, n.clone())).collect();
+    // Disable Claude Code's experimental Code Mode on every ccat launch so Remote Control stays available and sessions stay portable.
+    env.push(("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "0".into()));
     let mut mcp_config = None;
     if let Some(w) = compact_window(l.compact_window, routed, &overrides, std::env::var_os("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_some()) {
         env.push(("CLAUDE_CODE_AUTO_COMPACT_WINDOW", w));
@@ -2020,18 +2565,15 @@ fn prepare(l: &Launch, folder: &str) -> Result<Prepared, String> {
             return Err(format!("{} can't be served as set; check it in ccat", bad.join(", ")));
         }
         {
-            match start_proxy(&l.providers, (l.fail_on_limit, l.no_paid_fallback, l.compress_tool_results), routes, PathBuf::from(folder), false) {
+            match start_proxy(&l.providers, (l.fail_on_limit, l.no_paid_fallback, l.compress_tool_results), &l.no_effort_models, routes, PathBuf::from(folder), false) {
                 Ok(px) => {
                     // A request held at a usage limit can wait for hours: Claude Code mustn't give up on it after its
                     // usual 10 minutes, nor after a shorter timeout inherited from the environment.
                     if let Some(ms) = api_timeout(l.fail_on_limit, l.hold_hours) {
                         env.push(("API_TIMEOUT_MS", ms));
                     }
-                    if uses_ag {
-                        let servers = serde_json::json!({ "mcpServers": { "antigravity": {
-                            "type": "http", "url": format!("{}/mcp", px.url), "headers": { "Authorization": format!("Bearer {}", px.token) },
-                        } } });
-                        mcp_config = Some(servers.to_string());
+                    if uses_ag || has_ag {
+                        mcp_config = Some(ag_mcp_json(&px));
                     }
                     // The token rides in a header of its own: Claude tiers need Claude Code's login in `authorization`,
                     // and any tier may become one while the session runs. Without a login, the token stands in.
@@ -2040,10 +2582,25 @@ fn prepare(l: &Launch, folder: &str) -> Result<Prepared, String> {
                     if !providers::claude::claude_set_up() {
                         env.push(("ANTHROPIC_AUTH_TOKEN", px.token.clone()));
                     }
-                    env.push(("ANTHROPIC_BASE_URL", px.url.clone()));
+                    if l.https_proxy {
+                        let ca_cert = px.enable_https_proxy(None).map_err(|e| format!("could not initialize HTTPS proxy CA: {e}"))?;
+                        env.push(("HTTPS_PROXY", px.url.clone()));
+                        env.push(("https_proxy", px.url.clone()));
+                        env.push(("NODE_EXTRA_CA_CERTS", ca_cert.to_string_lossy().into_owned()));
+                        let existing_np = std::env::var("NO_PROXY").ok().or_else(|| std::env::var("no_proxy").ok());
+                        let np = merged_no_proxy(existing_np.as_deref());
+                        env.push(("NO_PROXY", np.clone()));
+                        env.push(("no_proxy", np));
+                    } else {
+                        env.push(("ANTHROPIC_BASE_URL", px.url.clone()));
+                    }
                 }
                 Err(e) => return Err(format!("could not start the local proxy: {e}")),
             }
+        }
+    } else if has_ag {
+        if let Ok(px) = start_proxy(&l.providers, (l.fail_on_limit, l.no_paid_fallback, l.compress_tool_results), &l.no_effort_models, Vec::new(), PathBuf::from(folder), false) {
+            mcp_config = Some(ag_mcp_json(&px));
         }
     }
     Ok(Prepared { env, overrides, mcp_config, names, routed, uses_ag })
@@ -2052,12 +2609,13 @@ fn prepare(l: &Launch, folder: &str) -> Result<Prepared, String> {
 fn claude_settings(overrides: &serde_json::Map<String, serde_json::Value>, env: &[(&str, String)]) -> serde_json::Value {
     let mut settings = serde_json::json!({});
     if !overrides.is_empty() { settings["modelOverrides"] = serde_json::json!(overrides); }
-    // Claude settings can override inherited env; a routed launch owns this non-secret endpoint.
-    if let Some((_, url)) = env.iter().find(|(key, _)| *key == "ANTHROPIC_BASE_URL") {
-        settings["env"] = serde_json::json!({"ANTHROPIC_BASE_URL": url});
-        for (k, w) in env.iter().filter(|(key, _)| ["CLAUDE_CODE_AUTO_COMPACT_WINDOW", "API_TIMEOUT_MS"].contains(key)) {
-            settings["env"][*k] = w.clone().into();
-        }
+    // Claude settings can override inherited env; pin selected launch vars (when set) without touching HTTPS_PROXY mode's base URL.
+    let mut pinned = serde_json::Map::new();
+    for (k, v) in env.iter().filter(|(key, _)| ["ANTHROPIC_BASE_URL", "CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "API_TIMEOUT_MS"].contains(key)) {
+        pinned.insert((*k).to_string(), v.clone().into());
+    }
+    if !pinned.is_empty() {
+        settings["env"] = serde_json::Value::Object(pinned);
     }
     settings
 }
@@ -2078,11 +2636,18 @@ fn run_claude(l: Launch, cwd: &str) {
             eprintln!("       {:<6} {}{shown}", TIERS[t].0, route_text(r));
         }
     }
+    if routed && l.https_proxy {
+        if let Some((_, ca)) = env.iter().find(|(k, _)| *k == "NODE_EXTRA_CA_CERTS") {
+            eprintln!("       HTTPS proxy mode: active (Remote Control preserved; CA at {ca})");
+        }
+    }
     if routed {
         eprintln!("       proxy log: {}", common::log_path().display());
     }
     if uses_ag {
         eprintln!("       Antigravity extras: WebSearch → Google Search, MCP tool mcp__antigravity__generate_image");
+    } else if mcp_config.is_some() {
+        eprintln!("       Antigravity MCP: mcp__antigravity__generate_image");
     }
 
     let build = |program: &str| {
@@ -2095,7 +2660,8 @@ fn run_claude(l: Launch, cwd: &str) {
         if settings.as_object().is_some_and(|s| !s.is_empty()) {
             cmd.arg("--settings").arg(settings.to_string());
         }
-        cmd.args(std::env::args_os().skip(1)); // `ccat --resume` → `claude --resume`
+        cmd.args(&l.claude_args);
+        cmd.args(forwarded_args()); // `ccat --resume` → `claude --resume`
         // Last on purpose: `--mcp-config` is variadic and would swallow a positional prompt that followed it.
         if let Some(json) = &mcp_config {
             cmd.arg("--mcp-config").arg(json);
@@ -2192,6 +2758,15 @@ mod tests {
 
     /// Held by the tests that write the test config (a launcher saves on drop; the Settings tests save too).
     pub(crate) static CONFIG_FILE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn project_launch_uses_the_saved_effort_and_cli_override() {
+        let cfg = from_raw(serde_json::json!({"effort": "high"}));
+        assert_eq!(orchestrator::launch_args(&cfg, &[]).unwrap(), ["--effort", "high"]);
+        assert!(orchestrator::launch_args(&cfg, &["--effort=low".into()]).unwrap().is_empty());
+        let old = from_raw(serde_json::json!({}));
+        assert!(orchestrator::launch_args(&old, &[]).unwrap().is_empty());
+    }
 
     pub(super) fn live_config() -> Config {
         let text = fs::read_to_string(user_config_path()).expect("Existing ccat config required");
@@ -2400,23 +2975,42 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_mode_is_official_unless_a_codex_login_can_run_on_legacy() {
-        let mode = |raw: serde_json::Value| from_raw(raw).providers.iter().find(|p| p.chatgpt).map(|p| (p.gpt_legacy(), p.chatgpt_legacy));
-        // A fresh config, and one with only a Sign in with ChatGPT account: Official.
-        assert_eq!(mode(serde_json::json!({})), Some((false, Some(false))));
-        let own = serde_json::json!({ "providers": [{ "name": "ChatGPT", "chatgpt": true, "chatgpt_accounts": [{ "key": "k", "granted": true }] }] });
-        assert_eq!(mode(own), Some((false, Some(false))));
-        // Saved before the modes existed with a Codex-client sign-in, which only the Codex backend takes: Legacy.
-        let old = serde_json::json!({ "providers": [{ "name": "ChatGPT", "chatgpt": true, "chatgpt_accounts": [{ "key": "k", "granted": true, "route": "codex" }] }] });
-        assert_eq!(mode(old), Some((true, Some(true))));
-        // Only leftover Codex CLI imports (no token, can run nowhere): Official, like a new config.
-        let import = serde_json::json!({ "providers": [{ "name": "ChatGPT", "chatgpt": true, "chatgpt_accounts": [{ "key": "codex-cli", "granted": true, "route": "codex-cli" }] }] });
-        assert_eq!(mode(import), Some((false, Some(false))));
-        // Once chosen, the choice stays, whatever the accounts say, and survives a save.
-        let chosen = serde_json::json!({ "providers": [{ "name": "ChatGPT", "chatgpt": true, "chatgpt_legacy": false, "chatgpt_accounts": [{ "key": "k", "route": "codex-cli" }] }] });
-        assert_eq!(mode(chosen), Some((false, Some(false))));
-        let back: Config = serde_json::from_value(serde_json::to_value(from_raw(serde_json::json!({ "providers": [{ "name": "ChatGPT", "chatgpt": true, "chatgpt_accounts": [{ "key": "k", "route": "codex" }] }] }))).unwrap()).unwrap();
-        assert_eq!(back.providers.iter().find(|p| p.chatgpt).map(|p| p.chatgpt_legacy), Some(Some(true)));
+    fn chatgpt_accounts_migrate_into_per_account_dual_routes() {
+        let accts = |raw: serde_json::Value| {
+            from_raw(raw)
+                .providers
+                .into_iter()
+                .find(|p| p.chatgpt)
+                .map(|p| p.chatgpt_accounts)
+                .unwrap_or_default()
+        };
+        // A legacy Sign in with ChatGPT row migrates to `official_key` + `route: "official"`.
+        let own = serde_json::json!({ "providers": [{ "name": "ChatGPT", "chatgpt": true, "chatgpt_accounts": [{ "key": "k_off", "email": "a@b.c", "granted": true }] }] });
+        let a = accts(own);
+        assert_eq!((a.len(), a[0].official_key.as_str(), a[0].codex_key.as_str(), a[0].route.as_str()), (1, "k_off", "", chatgpt::OFFICIAL));
+
+        // A legacy Codex-client row migrates to `codex_key` + `route: "codex"`.
+        let old = serde_json::json!({ "providers": [{ "name": "ChatGPT", "chatgpt": true, "chatgpt_accounts": [{ "key": "k_cx", "email": "a@b.c", "granted": true, "route": "codex" }] }] });
+        let a = accts(old);
+        assert_eq!((a.len(), a[0].codex_key.as_str(), a[0].official_key.as_str(), a[0].route.as_str()), (1, "k_cx", "", chatgpt::CODEX));
+
+        // Two legacy rows with the same email merge into one dual-login account, inheriting `chatgpt_fast` and `chatgpt_legacy`.
+        let both = serde_json::json!({
+            "providers": [{
+                "name": "ChatGPT", "chatgpt": true, "chatgpt_legacy": false, "chatgpt_fast": true,
+                "chatgpt_accounts": [
+                    { "key": "k_cx", "email": "A@B.C", "granted": true, "route": "codex" },
+                    { "key": "k_off", "email": "a@b.c", "granted": true, "route": "" }
+                ]
+            }]
+        });
+        let cfg = from_raw(both);
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert!(saved["providers"][1].get("chatgpt_legacy").is_none() && saved["providers"][1].get("chatgpt_fast").is_none());
+        let back = from_raw(saved);
+        let a = &back.providers[1].chatgpt_accounts;
+        assert_eq!(a.len(), 1);
+        assert_eq!((a[0].codex_key.as_str(), a[0].official_key.as_str(), a[0].route.as_str(), a[0].fast), ("k_cx", "k_off", chatgpt::OFFICIAL, true));
     }
 
     #[test]
@@ -2477,8 +3071,8 @@ mod tests {
 
         // Free models carry the green Free badge in the selectors; Ollama Cloud's never do (all are billed).
         let or = Provider { models: vec!["a/b:free".into(), "a/c".into()], custom: vec!["a/d:free".into()], ..endpoint("OR") };
-        let tags: Vec<(String, &str)> = model_groups(&[or, Provider { models: vec!["kimi-k3".into()], ..ol }], &(String::new(), Vec::new()), false)[1..].iter().flat_map(|(_, c)| c.iter().map(|c| (c.model.clone(), c.tag))).collect();
-        assert_eq!(tags, [("a/b:free".to_string(), FREE), ("a/c".into(), ""), ("a/d:free".into(), FREE), ("kimi-k3".into(), "")]);
+        let tags: Vec<(String, String)> = model_groups(&[or, Provider { models: vec!["kimi-k3".into()], ..ol }], &(String::new(), Vec::new()), false)[1..].iter().flat_map(|(_, c)| c.iter().map(|c| (c.model.clone(), c.tag.clone()))).collect();
+        assert_eq!(tags, [("a/b:free".to_string(), FREE.to_string()), ("a/c".into(), String::new()), ("a/d:free".into(), FREE.to_string()), ("kimi-k3".into(), String::new())]);
 
         // A local server URL an older ccat saved for the built-in goes back to Ollama Cloud.
         let mut cfg = Config { providers: vec![Provider { name: OLLAMA_NAME.into(), ollama: true, url: "http://localhost:11434".into(), ..Default::default() }], ..Default::default() };
@@ -2526,8 +3120,8 @@ mod tests {
         builtin_chatgpt(&mut cfg);
         builtin_ollama(&mut cfg);
         builtin_gemini_web(&mut cfg);
-        builtin_kiro(&mut cfg);
-        builtin_kiro(&mut cfg);
+        builtin_kiro(&mut cfg, false);
+        builtin_kiro(&mut cfg, false);
         let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, [AG_NAME, GPT_NAME, OLLAMA_NAME, GEMINI_WEB_NAME, KIRO_NAME, "OR", "Kiro endpoint"], "one Kiro, fifth; a user's own \"Kiro\" endpoint is renamed");
         assert_eq!(cfg.tiers[0].provider, "Kiro endpoint", "tiers follow the rename");
@@ -2535,12 +3129,14 @@ mod tests {
 
         let mut k = cfg.providers[4].clone();
         k.kiro_models = vec![kiro::KiroModel { id: "claude-sonnet-4.6".into(), max_input: 1_000_000, ..Default::default() }];
+        k.kiro_accounts = vec![kiro::KiroAccount { refresh_token: "RT".into(), ..Default::default() }];
         let claude: Vec<String> = Vec::new();
         let (up, model) = target(KIRO_NAME, "claude-sonnet-4.6", std::slice::from_ref(&k), &claude, 0, "").unwrap();
         assert_eq!((format!("{up:?}"), model.as_str()), ("Kiro".into(), "claude-sonnet-4.6"), "ids keep their dots; Debug never shows a key");
         assert!(matches!(up, proxy::Upstream::Kiro { meta: Some(m), .. } if m.max_input == 1_000_000));
-        let (up, _) = target(KIRO_NAME, "auto", &[Provider { key: " ksk_1 ".into(), ..k.clone() }], &claude, 0, "").unwrap();
+        let (up, _) = target(KIRO_NAME, "auto", &[Provider { key: " ksk_1 ".into(), kiro_accounts: Vec::new(), ..k.clone() }], &claude, 0, "").unwrap();
         assert!(matches!(up, proxy::Upstream::Kiro { key, meta: None } if key == "ksk_1"), "an unlisted model goes without facts");
+        assert!(target(KIRO_NAME, "auto", &[Provider { kiro_accounts: Vec::new(), ..k.clone() }], &claude, 0, "").is_none(), "no accounts and no key cannot route");
         assert!(target(KIRO_NAME, "auto", &[Provider { disabled: true, ..k }], &claude, 0, "").is_none());
     }
 
@@ -2569,11 +3165,8 @@ mod tests {
                 disk: Disk::new(),
                 folder: String::new(),
                 profile: profiles::Bar::default(),
-                folder_choice: 0,
-                custom_folder: String::new(),
                 running: (std::time::Instant::now(), false),
                 logo: None,
-                folders: Vec::new(),
                 err: String::new(),
                 claude_list: None,
                 release_rx: None,
@@ -2843,7 +3436,7 @@ mod tests {
     fn live_mixed_tiers() {
         let cfg = live_config();
         let tiers = [Route::default(), Route::default(), route(AG_NAME, "gemini-3.8-flash-tiered", "claude-sonnet-5-5"), Route::default()];
-        let l = Launch { tiers, providers: cfg.providers, claude_models: cfg.claude_models, claude_off: false, folder: String::new(), bypass: false, fail_on_limit: false, no_paid_fallback: false, compress_tool_results: false, compact_window: 0, hold_hours: 0 };
+        let l = Launch { tiers, providers: cfg.providers, claude_models: cfg.claude_models, claude_off: false, folder: String::new(), bypass: false, claude_args: Vec::new(), fail_on_limit: false, no_paid_fallback: false, compress_tool_results: false, compact_window: 0, hold_hours: 0, no_effort_models: Vec::new(), https_proxy: false };
         let dir = std::env::temp_dir().display().to_string();
         let p = prepare(&l, &dir).unwrap();
         assert!(p.routed && !p.env.iter().any(|(k, _)| *k == "ANTHROPIC_AUTH_TOKEN"), "official tiers keep the Claude login");
@@ -2890,7 +3483,7 @@ mod tests {
         let mut cfg = live_config();
         cfg.tiers = [Route::default(), Route::default(), route(AG_NAME, "gemini-3.8-flash-tiered", "claude-sonnet-5-5"), Route::default()];
         save(&cfg, &serde_json::Value::Null).unwrap();
-        let l = Launch { tiers: cfg.tiers.clone(), providers: cfg.providers.clone(), claude_models: cfg.claude_models.clone(), claude_off: false, folder: String::new(), bypass: false, fail_on_limit: false, no_paid_fallback: false, compress_tool_results: false, compact_window: 0, hold_hours: 0 };
+        let l = Launch { tiers: cfg.tiers.clone(), providers: cfg.providers.clone(), claude_models: cfg.claude_models.clone(), claude_off: false, folder: String::new(), bypass: false, claude_args: Vec::new(), fail_on_limit: false, no_paid_fallback: false, compress_tool_results: false, compact_window: 0, hold_hours: 0, no_effort_models: Vec::new(), https_proxy: false };
         let work = std::env::temp_dir().display().to_string();
         let p = prepare(&l, &work).unwrap();
         let ask = || {
@@ -2917,4 +3510,391 @@ mod tests {
         assert!(ask(), "the same session's next Sonnet request went to Anthropic");
     }
 
+    #[test]
+    fn antigravity_per_account_models_gate_target_problem_and_picker() {
+        let _files = CONFIG_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let acc = |email: &str, disabled: bool, models: &[&str]| antigravity::Account {
+            email: email.into(),
+            plan: "g1-pro-tier".into(),
+            disabled,
+            models: models.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let mut ag = Provider {
+            name: AG_NAME.into(),
+            antigravity: true,
+            models: vec!["exclusive".into(), "shared".into()],
+            accounts: vec![acc("a@x", false, &["shared"]), acc("b@x", false, &["shared", "exclusive"])],
+            ..Default::default()
+        };
+        let app_for = |ag: Provider, model: &str| App {
+            cfg: Config {
+                providers: vec![ag],
+                tiers: [route(AG_NAME, model, ""), Route::default(), Route::default(), Route::default()],
+                ..Default::default()
+            },
+            loaded: serde_json::Value::Null,
+            cwd: String::new(),
+            disk: Disk::new(),
+            folder: String::new(),
+            profile: profiles::Bar::default(),
+            running: (std::time::Instant::now(), false),
+            logo: None,
+            err: String::new(),
+            claude_list: None,
+            release_rx: None,
+            latest: None,
+            plans: None,
+            out: Arc::new(Mutex::new(None)),
+        };
+
+        // Both enabled: both models route, no launch problem, picker shows 1/2 badge for exclusive.
+        assert!(target(AG_NAME, "shared", std::slice::from_ref(&ag), &[], 0, "").is_some());
+        assert!(target(AG_NAME, "exclusive", std::slice::from_ref(&ag), &[], 0, "").is_some());
+        assert_eq!(app_for(ag.clone(), "exclusive").problem(0), None);
+        let groups = model_groups(std::slice::from_ref(&ag), &(String::new(), Vec::new()), false);
+        let ex = groups[1].1.iter().find(|c| c.model == "exclusive").unwrap();
+        let sh = groups[1].1.iter().find(|c| c.model == "shared").unwrap();
+        assert_eq!((ex.tag.as_str(), ex.tip.as_str()), ("1/2", "Supported by: b"));
+        assert_eq!((sh.tag.as_str(), sh.tip.as_str()), ("", ""));
+
+        // Disable b@x: exclusive no longer routes, problem names exclusive, picker shows 0/1 with disabled hint.
+        ag.accounts[1].disabled = true;
+        assert!(target(AG_NAME, "shared", std::slice::from_ref(&ag), &[], 0, "").is_some());
+        assert!(target(AG_NAME, "exclusive", std::slice::from_ref(&ag), &[], 0, "").is_none());
+        let (msg, open) = app_for(ag.clone(), "exclusive[1m]").problem(0).unwrap();
+        assert!(open && msg.contains("exclusive"), "{msg}");
+        let groups = model_groups(std::slice::from_ref(&ag), &(String::new(), Vec::new()), false);
+        let ex = groups[1].1.iter().find(|c| c.model == "exclusive").unwrap();
+        assert_eq!(ex.tag, "0/1");
+        assert!(ex.tip.contains("disabled: b"), "{:?}", ex.tip);
+
+        // An unscanned enabled account keeps any model routable as a fallback.
+        ag.accounts.push(acc("c@x", false, &[]));
+        assert!(target(AG_NAME, "exclusive", std::slice::from_ref(&ag), &[], 0, "").is_some());
+        assert_eq!(app_for(ag, "exclusive").problem(0), None);
+    }
+
+    #[test]
+    fn antigravity_disabled_models_gate_target_problem_and_picker() {
+        let _files = CONFIG_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let acc = |email: &str, models: &[&str]| antigravity::Account {
+            email: email.into(),
+            plan: "g1-pro-tier".into(),
+            models: models.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let mut ag = Provider {
+            name: AG_NAME.into(),
+            antigravity: true,
+            models: vec!["exclusive".into(), "shared".into()],
+            accounts: vec![acc("a@x", &["shared"]), acc("b@x", &["shared", "exclusive"])],
+            ..Default::default()
+        };
+        let app_for = |ag: Provider, model: &str| App {
+            cfg: Config {
+                providers: vec![ag],
+                tiers: [route(AG_NAME, model, ""), Route::default(), Route::default(), Route::default()],
+                ..Default::default()
+            },
+            loaded: serde_json::Value::Null,
+            cwd: String::new(),
+            disk: Disk::new(),
+            folder: String::new(),
+            profile: profiles::Bar::default(),
+            running: (std::time::Instant::now(), false),
+            logo: None,
+            err: String::new(),
+            claude_list: None,
+            release_rx: None,
+            latest: None,
+            plans: None,
+            out: Arc::new(Mutex::new(None)),
+        };
+
+        // Turning `exclusive` off on `b@x` leaves `shared` routable (even on both), blocks `exclusive`, flags problem, and notes `off on: b`.
+        ag.accounts[1].set_model_enabled("exclusive", false);
+        assert!(target(AG_NAME, "shared", std::slice::from_ref(&ag), &[], 0, "").is_some());
+        assert!(target(AG_NAME, "exclusive", std::slice::from_ref(&ag), &[], 0, "").is_none());
+        let (msg, open) = app_for(ag.clone(), "exclusive[1m]").problem(0).unwrap();
+        assert!(open && msg.contains("exclusive"), "{msg}");
+        let groups = model_groups(std::slice::from_ref(&ag), &(String::new(), Vec::new()), false);
+        let ex = groups[1].1.iter().find(|c| c.model == "exclusive").unwrap();
+        assert_eq!(ex.tag, "0/2");
+        assert!(ex.tip.contains("off on: b"), "{:?}", ex.tip);
+
+        // Turning `shared` off only on `a@x`: `shared` stays routable via `b@x`, no launch problem, picker badge shows 1/2 (`off on: a`).
+        ag.accounts[0].set_model_enabled("shared", false);
+        assert!(target(AG_NAME, "shared", std::slice::from_ref(&ag), &[], 0, "").is_some());
+        assert_eq!(app_for(ag.clone(), "shared").problem(0), None);
+        let groups = model_groups(std::slice::from_ref(&ag), &(String::new(), Vec::new()), false);
+        let sh = groups[1].1.iter().find(|c| c.model == "shared").unwrap();
+        assert_eq!((sh.tag.as_str(), sh.tip.as_str()), ("1/2", "Supported by: b (off on: a)"));
+
+        // Re-enabling `exclusive` on `b@x` restores routing immediately.
+        ag.accounts[1].set_model_enabled("exclusive", true);
+        assert!(target(AG_NAME, "exclusive", std::slice::from_ref(&ag), &[], 0, "").is_some());
+        assert_eq!(app_for(ag, "exclusive").problem(0), None);
+    }
+
+    #[test]
+    fn antigravity_effort_base_model_in_picker_selector_target_and_problem() {
+        let _files = CONFIG_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let acc = |email: &str, models: &[&str]| antigravity::Account {
+            email: email.into(),
+            plan: "g1-pro-tier".into(),
+            models: models.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let mut ag = Provider {
+            name: AG_NAME.into(),
+            antigravity: true,
+            models: vec![
+                "claude-sonnet-4-6".into(),
+                "gemini-3.8-flash-high".into(),
+                "gemini-3.8-flash-low".into(),
+                "gemini-3.8-flash-xhigh".into(),
+                "solo-low".into(),
+            ],
+            // Stale custom entry of a grouped base model must not duplicate in the picker.
+            custom: vec!["gemini-3.8-flash".into()],
+            accounts: vec![
+                acc("a@x", &["gemini-3.8-flash-low", "gemini-3.8-flash-high", "claude-sonnet-4-6"]),
+                acc("b@x", &["gemini-3.8-flash-xhigh", "solo-low"]),
+            ],
+            ..Default::default()
+        };
+        let gw = Provider {
+            name: "Gemini Web".into(),
+            gemini_web: true,
+            models: vec!["gemini-3.8-flash".into()],
+            ..Default::default()
+        };
+        let app_for = |ag: Provider, model: &str| App {
+            cfg: Config {
+                providers: vec![ag],
+                tiers: [route(AG_NAME, model, ""), Route::default(), Route::default(), Route::default()],
+                ..Default::default()
+            },
+            loaded: serde_json::Value::Null,
+            cwd: String::new(),
+            disk: Disk::new(),
+            folder: String::new(),
+            profile: profiles::Bar::default(),
+            running: (std::time::Instant::now(), false),
+            logo: None,
+            err: String::new(),
+            claude_list: None,
+            release_rx: None,
+            latest: None,
+            plans: None,
+            out: Arc::new(Mutex::new(None)),
+        };
+
+        let groups = model_groups(&[ag.clone(), gw.clone()], &("gemini-3.8-flash".into(), Vec::new()), false);
+        let ag_choices = &groups[1].1;
+        let names: Vec<&str> = ag_choices.iter().map(|c| c.model.as_str()).collect();
+        assert_eq!(
+            names,
+            ["claude-sonnet-4-6", "gemini-3.8-flash", "gemini-3.8-flash-high", "gemini-3.8-flash-low", "gemini-3.8-flash-xhigh", "solo-low"],
+            "grouped base model appears once before its variants without custom/typed duplicates or lone-variant bases"
+        );
+        let base_choice = ag_choices.iter().find(|c| c.model == "gemini-3.8-flash").unwrap();
+        assert_eq!(base_choice.tag, "effort");
+        assert!(base_choice.tip.contains("low → gemini-3.8-flash-low (a)") && base_choice.tip.contains("xhigh → gemini-3.8-flash-xhigh (b)"), "{}", base_choice.tip);
+
+        assert_eq!(selector_text(AG_NAME, "gemini-3.8-flash", &[], &[ag.clone(), gw.clone()]), "gemini-3.8-flash (Antigravity)");
+        assert_eq!(selector_text(AG_NAME, "gemini-3.8-flash", &[], std::slice::from_ref(&ag)), "gemini-3.8-flash");
+        assert!(target(AG_NAME, "gemini-3.8-flash", std::slice::from_ref(&ag), &[], 0, "").is_some());
+        assert_eq!(app_for(ag.clone(), "gemini-3.8-flash").problem(0), None);
+
+        // Turning off all effort variants across all accounts blocks routing and surfaces a problem.
+        ag.accounts[0].set_model_enabled("gemini-3.8-flash-low", false);
+        ag.accounts[0].set_model_enabled("gemini-3.8-flash-high", false);
+        ag.accounts[1].set_model_enabled("gemini-3.8-flash-xhigh", false);
+        assert!(target(AG_NAME, "gemini-3.8-flash", std::slice::from_ref(&ag), &[], 0, "").is_none());
+        let (msg, open) = app_for(ag.clone(), "gemini-3.8-flash").problem(0).unwrap();
+        assert!(open && msg.contains("gemini-3.8-flash"), "{msg}");
+        let groups2 = model_groups(std::slice::from_ref(&ag), &(String::new(), Vec::new()), false);
+        let base2 = groups2[1].1.iter().find(|c| c.model == "gemini-3.8-flash").unwrap();
+        assert_eq!(base2.tag, "0/2");
+    }
+
+    #[test]
+    fn disabled_suffix_models_are_hidden_and_prohibited() {
+        let mut ag = Provider {
+            name: AG_NAME.into(),
+            antigravity: true,
+            models: vec!["gemini-3.8-flash-high".into(), "gemini-4-argon-disabled".into()],
+            custom: vec!["test-disabled".into()],
+            accounts: vec![antigravity::Account { email: "a@x".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let groups = model_groups(std::slice::from_ref(&ag), &("foo-disabled".into(), vec!["claude-sonnet-5-5".into(), "claude-disabled".into()]), false);
+        let official_names: Vec<&str> = groups[0].1.iter().map(|c| c.model.as_str()).collect();
+        assert_eq!(official_names, ["", "claude-sonnet-5-5"]);
+        let ag_names: Vec<&str> = groups[1].1.iter().map(|c| c.model.as_str()).collect();
+        assert_eq!(ag_names, ["gemini-3.8-flash-high"]);
+        assert!(target(AG_NAME, "gemini-4-argon-disabled", std::slice::from_ref(&ag), &[], 0, "").is_none());
+        assert!(target(AG_NAME, "gemini-4-argon-disabled[1m]", std::slice::from_ref(&ag), &[], 0, "").is_none());
+        assert!(target("", "claude-disabled", std::slice::from_ref(&ag), &[], 0, "").is_none());
+        ag.accounts[0].models = vec!["gemini-3.8-flash-high".into(), "gemini-4-argon-disabled".into()];
+        assert!(!ag.accounts[0].offers("gemini-4-argon-disabled"));
+    }
+
+    #[test]
+    fn ordered_projects_puts_current_first_then_pinned_then_recents_with_custom_meta() {
+        let mut cfg = Config {
+            recents: vec!["D:/Work/alpha".into(), "D:/Dev/ccat".into(), "D:/Work/beta".into()],
+            projects: vec![
+                ProjectConfig { path: "D:/Work/beta".into(), name: "Beta App".into(), icon: "star".into(), color: 0x3B82F6, pinned: true },
+                ProjectConfig { path: "D:/Dev/ccat".into(), name: "ccat Studio".into(), icon: "diamond".into(), color: 0xE06C5A, pinned: false },
+            ],
+            ..Default::default()
+        };
+        let list = ordered_projects(&cfg, "D:/Dev/ccat");
+        let summary: Vec<(&str, &str, &str, bool)> = list
+            .iter()
+            .map(|e| (e.display_name.as_str(), e.short_path.as_str(), e.icon.as_str(), e.pinned))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("ccat Studio", "Dev/ccat", "diamond", false),
+                ("Beta App", "Work/beta", "star", true),
+                ("alpha", "Work/alpha", "folder", false),
+            ]
+        );
+        cfg.projects[1].pinned = true;
+        let list2 = ordered_projects(&cfg, "D:/Dev/ccat");
+        assert!(list2[0].pinned);
+        assert_eq!(default_project_color("D:/Work/alpha"), default_project_color("D:/Work/alpha"));
+    }
+
+    #[test]
+    fn antigravity_mcp_attaches_for_plain_and_non_ag_routed_sessions() {
+        let mut ag = Provider {
+            name: AG_NAME.into(),
+            antigravity: true,
+            accounts: vec![antigravity::Account {
+                email: "img@x".into(),
+                plan: "free-tier".into(),
+                models: vec!["gemini-3.8-flash-high".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ep = Provider {
+            name: "OR".into(),
+            url: "https://openrouter.ai/api".into(),
+            key: "sk-test".into(),
+            models: vec!["vendor/m".into()],
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().display().to_string();
+
+        let mk = |tiers: [Route; 4], providers: Vec<Provider>| Launch {
+            tiers,
+            providers,
+            claude_models: Vec::new(),
+            claude_off: false,
+            folder: dir.clone(),
+            bypass: false,
+            claude_args: Vec::new(),
+            fail_on_limit: false,
+            no_paid_fallback: false,
+            compress_tool_results: false,
+            compact_window: 0,
+            hold_hours: 0,
+            no_effort_models: Vec::new(),
+            https_proxy: false,
+        };
+
+        // Plain all-Claude session still leaves ANTHROPIC_BASE_URL untouched while exposing Antigravity MCP.
+        let prep_plain = prepare(&mk(Default::default(), vec![ag.clone(), ep.clone()]), &dir).unwrap();
+        assert!(!prep_plain.routed && !prep_plain.uses_ag);
+        assert!(!prep_plain.env.iter().any(|(k, _)| *k == "ANTHROPIC_BASE_URL"));
+        let mcp_json = prep_plain.mcp_config.expect("plain session gets Antigravity MCP");
+        assert!(mcp_json.contains("/mcp"));
+
+        // Non-Antigravity routed session (e.g. OpenRouter) also exposes Antigravity MCP.
+        let mut or_tiers: [Route; 4] = Default::default();
+        or_tiers[2] = route("OR", "vendor/m", "");
+        let prep_or = prepare(&mk(or_tiers, vec![ag.clone(), ep.clone()]), &dir).unwrap();
+        assert!(prep_or.routed && !prep_or.uses_ag);
+        assert!(prep_or.mcp_config.is_some());
+
+        // Disabled Antigravity provider does not expose MCP on non-Antigravity sessions.
+        ag.disabled = true;
+        let prep_disabled = prepare(&mk(Default::default(), vec![ag, ep]), &dir).unwrap();
+        assert!(prep_disabled.mcp_config.is_none());
+    }
+
+    #[test]
+    fn https_proxy_prepare_sets_proxy_env_and_keeps_anthropic_base_url_unset() {
+        let ep = Provider {
+            name: "OR".into(),
+            url: "https://openrouter.ai/api".into(),
+            key: "sk-test".into(),
+            models: vec!["vendor/m".into()],
+            ..Default::default()
+        };
+        let mut tiers: [Route; 4] = Default::default();
+        tiers[2] = route("OR", "vendor/m", "");
+        let dir = std::env::temp_dir().display().to_string();
+        let l = Launch {
+            tiers,
+            providers: vec![ep],
+            claude_models: Vec::new(),
+            claude_off: false,
+            folder: dir.clone(),
+            bypass: false,
+            claude_args: Vec::new(),
+            fail_on_limit: false,
+            no_paid_fallback: false,
+            compress_tool_results: false,
+            compact_window: 0,
+            hold_hours: 1,
+            no_effort_models: vec!["gemini-4-hydrogen-sonar".into()],
+            https_proxy: true,
+        };
+        let p = prepare(&l, &dir).unwrap();
+        let get = |name: &str| p.env.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone());
+        assert!(get("ANTHROPIC_BASE_URL").is_none(), "HTTPS proxy mode must not override ANTHROPIC_BASE_URL");
+        assert!(get("HTTPS_PROXY").is_some_and(|u| u.starts_with("http://127.0.0.1:")));
+        assert_eq!(get("https_proxy"), get("HTTPS_PROXY"));
+        let ca = get("NODE_EXTRA_CA_CERTS").expect("NODE_EXTRA_CA_CERTS must be set");
+        assert!(std::path::Path::new(&ca).is_file(), "CA file must exist at {ca}");
+        let np = get("NO_PROXY").expect("NO_PROXY must be set");
+        assert!(np.contains("127.0.0.1") && np.contains("localhost") && np.contains("::1"), "{np}");
+        let settings = claude_settings(&p.overrides, &p.env);
+        assert!(settings.get("env").and_then(|e| e.get("ANTHROPIC_BASE_URL")).is_none());
+        assert_eq!(settings["env"]["API_TIMEOUT_MS"], "3600000");
+        assert_eq!(settings["env"]["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "0");
+    }
+
+    #[test]
+    fn prepare_and_claude_settings_disable_code_mode_on_all_launches() {
+        let dir = std::env::temp_dir().display().to_string();
+        let l = Launch {
+            tiers: Default::default(),
+            providers: Vec::new(),
+            claude_models: Vec::new(),
+            claude_off: false,
+            folder: dir.clone(),
+            bypass: false,
+            claude_args: Vec::new(),
+            fail_on_limit: false,
+            no_paid_fallback: false,
+            compress_tool_results: false,
+            compact_window: 0,
+            hold_hours: 0,
+            no_effort_models: Vec::new(),
+            https_proxy: false,
+        };
+        let p = prepare(&l, &dir).unwrap();
+        assert!(p.env.contains(&("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "0".into())));
+        let settings = claude_settings(&p.overrides, &p.env);
+        assert_eq!(settings["env"]["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "0");
+    }
 }

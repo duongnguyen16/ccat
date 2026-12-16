@@ -8,6 +8,7 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Glyph {
     Sliders,
+    Folder,
     Route,
     Leaf,
     Monitor,
@@ -24,7 +25,6 @@ pub(super) enum Glyph {
     Link,
     Plus,
     Terminal,
-    Cloud,
 }
 
 /// Draws `glyph` centred on `c`.
@@ -46,6 +46,9 @@ pub(super) fn paint(pt: &egui::Painter, c: Pos2, glyph: Glyph, color: Color32) {
                 line((-7.0, y), (7.0, y));
                 pt.circle_filled(at(knob, y), 2.2, color);
             }
+        }
+        Glyph::Folder => {
+            poly(&[(-7.0, -5.0), (-2.0, -5.0), (0.0, -3.0), (7.0, -3.0), (7.0, 5.5), (-7.0, 5.5)]);
         }
         Glyph::Route => {
             // One line that forks in two, each branch ending in an arrowhead.
@@ -76,13 +79,6 @@ pub(super) fn paint(pt: &egui::Painter, c: Pos2, glyph: Glyph, color: Color32) {
             pt.rect_stroke(egui::Rect::from_min_max(at(-7.5, -6.0), at(7.5, 6.0)), 1.5, s, egui::StrokeKind::Middle);
             open(&[(-4.0, -2.5), (-1.0, 0.0), (-4.0, 2.5)]);
             line((1.0, 2.5), (4.5, 2.5));
-        }
-        Glyph::Cloud => {
-            // Three overlapping bumps over a flat base.
-            for (x, y, r) in [(-3.5, 0.5, 3.5), (0.5, -2.0, 4.5), (4.5, 1.0, 3.0)] {
-                pt.circle_stroke(at(x, y), r, s);
-            }
-            line((-6.5, 4.0), (7.0, 4.0));
         }
         Glyph::Info => {
             pt.circle_stroke(c, 7.0, s);

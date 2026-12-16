@@ -1,11 +1,12 @@
 //! Pool controls show configured outbound addresses, never upstream server IPs.
+use crate::settings::type_scale as ty;
 use super::egress::{self, Config, Kind, NodeConfig};
 use crate::settings::{button, group, providers::{field, note}};
 use eframe::egui::{self, DragValue, Id, TextEdit};
 
 pub(crate) fn pools(ui: &mut egui::Ui, config: &mut Config, provider: usize) {
     let p = crate::pal(ui);
-    ui.label(egui::RichText::new("Outbound pools").size(14.5).color(p.fg));
+    ui.label(egui::RichText::new("Outbound pools").size(ty::SECTION).color(p.fg));
     note(ui, "Sticky per conversation. Refusals never rotate IPs. Addresses below are your configured routes, not OpenCode server IPs.", p.subtle);
     let kinds = [("Direct", Kind::Direct), ("HTTP proxy", Kind::HttpProxy), ("HTTPS proxy", Kind::HttpsProxy), ("Bind IP (unsupported)", Kind::BindIp), ("SOCKS5 (unsupported)", Kind::Socks5)]
         .into_iter().map(|(name, kind)| (name.to_string(), kind)).collect::<Vec<_>>();
@@ -15,7 +16,7 @@ pub(crate) fn pools(ui: &mut egui::Ui, config: &mut Config, provider: usize) {
             g.item(ui, |ui| {
                 ui.horizontal(|ui| {
                     crate::switch(ui, &mut node.enabled, "");
-                    ui.add(TextEdit::singleline(&mut node.name).desired_width(180.0).hint_text("Pool name"));
+                    ui.add(TextEdit::singleline(&mut node.name).margin(crate::INPUT_PADDING).desired_width(180.0).hint_text("Pool name"));
                     if crate::icon_btn(ui, crate::Icon::Delete).on_hover_text("Remove pool; active requests finish on their existing connection").clicked() { remove = Some(index); }
                 });
                 ui.horizontal(|ui| {

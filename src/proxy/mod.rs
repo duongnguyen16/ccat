@@ -8,12 +8,13 @@
 mod breaker;
 mod compress;
 pub(crate) mod http;
+pub(crate) mod https;
 pub(crate) mod sse;
 
 use crate::common::{self, Failure};
 use crate::providers::antigravity::{Account, Pool};
 use crate::providers::chatgpt::{self, ChatgptAccount, ChatgptModel};
-use http::{anthropic_api, forward, read_request, respond, respond_error, upstream_body, Req};
+use http::{anthropic_api, forward, read_request, respond, respond_error, upstream_body_opts, Req};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -52,49 +53,103 @@ pub struct Proxy {
     pub no_paid_fallback: Arc<AtomicBool>,
     /// Clean the tool results of requests that go to third-party routes (never Claude); switchable too.
     pub compress_tool_results: Arc<AtomicBool>,
+    /// Normalized model ids/bases whose Claude Code effort/thinking settings are ignored; swappable live.
+    pub no_effort_models: Arc<RwLock<HashSet<String>>>,
     ctx: Arc<Ctx>,
 }
 
 impl Proxy {
     /// Google accounts signed in while the session runs join its Antigravity pool (see `Pool::add`).
     pub fn add_accounts(&self, accounts: &[Account]) {
-        self.ctx.pool.add(accounts);
+        if self.ctx.pool.add(accounts) {
+            self.wake_held_requests();
+        }
     }
 
-    /// Switches the ChatGPT provider between Official (`false`) and Codex (Legacy) mode while the session runs.
-    pub fn set_chatgpt_legacy(&self, on: bool) {
-        self.ctx.gpt.set_legacy(on);
+    /// Rechecks pending requests after publishing routing or quota changes.
+    pub fn wake_held_requests(&self) {
+        self.ctx.wake.fetch_add(1, Ordering::Release);
+    }
+
+    /// Enables transparent HTTPS `CONNECT` proxying on this proxy instance, creating or loading
+    /// the local CA in `ca_dir` (or the default config dir when `None`) and returning `ca-cert.pem`'s path.
+    pub fn enable_https_proxy(&self, ca_dir: Option<&std::path::Path>) -> Result<PathBuf, String> {
+        let state = match ca_dir {
+            Some(d) => https::load_or_create_in(d)?,
+            None => https::load_or_create()?,
+        };
+        let path = state.ca_cert_path.clone();
+        *self.ctx.https.write().unwrap() = Some(Arc::new(state));
+        Ok(path)
+    }
+
+    /// Switches Antigravity between agy's request shape (`false`) and Legacy while the session runs.
+    pub fn set_ag_legacy(&self, on: bool) {
+        self.ctx.pool.legacy.store(on, Ordering::Relaxed);
+    }
+
+    /// Switches ChatGPT Fast mode (`service_tier: "priority"`) on or off across the pool (used by tests).
+    #[cfg(test)]
+    pub fn set_chatgpt_fast(&self, on: bool) {
+        self.ctx.gpt.set_fast(on);
+    }
+
+    /// Updates the Kiro multi-account pool when settings change.
+    pub fn set_kiro_accounts(&self, accounts: &[crate::providers::kiro::KiroAccount]) {
+        self.ctx.kiro_pool.set_accounts(accounts);
     }
 
     /// Fresh usage (the tray's `usage.json`): an account it shows with quota again, fetched after its block was set,
     /// goes back into rotation now rather than when the block's guess runs out. So a tier returns to its first
     /// route as soon as that resets, and held requests try again at once.
+    /// The shared flags file changed: an account cleared in Settings is back in rotation now.
+    pub fn reload_flags(&self) {
+        self.ctx.pool.reload_flags();
+        self.wake_held_requests();
+    }
+
     pub fn recheck(&self, u: &crate::usage::Usage) {
         let ctx = &self.ctx;
         let mut lifted = false;
         for (email, src) in u.antigravity.iter().filter(|(_, s)| s.error.is_empty()) {
-            // The second group's buckets cover Claude and GPT-OSS alike.
-            for (group, fams) in [("Gemini", &["gemini"][..]), ("Claude", &["claude", "gpt"][..])] {
-                let bars: Vec<_> = src.bars.iter().filter(|b| b.label.starts_with(group)).collect();
+            let by_group = |group: &str| -> Vec<&crate::usage::Bar> {
+                src.bars.iter().filter(|b| b.label.starts_with(group)).collect()
+            };
+            let gemini = by_group("Gemini");
+            let argon = by_group("Argon");
+            // On Ultra plans Google includes Argon in the Gemini bucket (no separate Argon group);
+            // fall back to Gemini bars when no dedicated Argon bars exist for this account.
+            let argon_effective = if argon.is_empty() { &gemini } else { &argon };
+            let claude = by_group("Claude");
+            // The Claude group's buckets cover Claude and GPT-OSS alike.
+            for (bars, fams) in [(&gemini, &["gemini"][..]), (argon_effective, &["argon"][..]), (&claude, &["claude", "gpt"][..])] {
                 if !bars.is_empty() {
                     for &fam in fams {
-                        ctx.pool.update_quota(email, fam, &bars, src.fetched);
+                        ctx.pool.update_quota(email, fam, bars, src.fetched);
                     }
-                }
-                if !bars.is_empty() && bars.iter().all(|b| !b.out()) {
-                    for f in fams {
-                        lifted |= ctx.pool.unblock(email, f, src.fetched);
+                    if bars.iter().all(|b| b.disabled || !b.out()) {
+                        for f in fams {
+                            lifted |= ctx.pool.unblock(email, f, src.fetched);
+                        }
                     }
                 }
             }
         }
+        for (key, entry) in &u.chatgpt_accounts {
+            if entry.source.error.is_empty() && !entry.source.bars.is_empty() {
+                ctx.gpt.update_quota(key, &entry.source.bars, entry.source.fetched);
+                if entry.source.bars.iter().all(|b| b.disabled || !b.out()) {
+                    lifted |= ctx.gpt.unblock_account(key, entry.source.fetched);
+                }
+            }
+        }
         let g = &u.chatgpt;
-        if g.error.is_empty() && !g.bars.is_empty() && g.bars.iter().all(|b| !b.out()) {
+        if u.chatgpt_accounts.is_empty() && g.error.is_empty() && !g.bars.is_empty() && g.bars.iter().all(|b| !b.out()) {
             lifted |= ctx.gpt.unblock(g.fetched);
         }
         *ctx.plan_backs.lock().unwrap() = [plan_back(&u.claude), plan_back(&u.chatgpt)];
         if lifted {
-            ctx.wake.fetch_add(1, Ordering::Relaxed);
+            self.wake_held_requests();
         }
     }
 
@@ -203,6 +258,12 @@ pub(crate) struct Ctx {
     pub(crate) step: AtomicU64,
     /// Gemini puts thought signatures on function calls, which Anthropic tool_use blocks can't carry: tool id → tagged signature.
     pub(crate) sigs: Mutex<HashMap<String, String>>,
+    /// Last non-empty agy tool declarations seen on this session, retained across toolless compaction turns for prompt-cache prefix reuse.
+    pub(crate) last_ag_tools: Mutex<Vec<Value>>,
+    /// Session-cached agy system prompt (folder -> prompt) to skip repeated disk walks and pin the prefix.
+    pub(crate) ag_system: Mutex<Option<(PathBuf, String)>>,
+    /// Session-cached cleaned tool declarations keyed by `(legacy, shell, client_tools)` hash.
+    pub(crate) ag_tools_cache: Mutex<Option<(u64, Vec<Value>)>>,
     pub(crate) routes: Arc<RwLock<Vec<Route>>>,
     /// For official and endpoint tiers: one agent, so their connections (and TLS sessions) are reused.
     pub(crate) http: ureq::Agent,
@@ -222,9 +283,17 @@ pub(crate) struct Ctx {
     /// When Claude Code's plan and the ChatGPT plan are back, by the last usage seen (see `plan_back`).
     pub(crate) plan_backs: Mutex<[u64; 2]>,
     pub(crate) gemini_pool: Arc<crate::providers::gemini_web::pool::Pool>,
+    pub(crate) kiro_pool: Arc<crate::providers::kiro::Pool>,
+    pub(crate) local_addr: std::net::SocketAddr,
+    pub(crate) no_effort_models: Arc<RwLock<HashSet<String>>>,
+    pub(crate) https: RwLock<Option<Arc<https::HttpsState>>>,
 }
 
 impl Ctx {
+    pub(crate) fn effort_disabled(&self, model: &str) -> bool {
+        crate::common::is_effort_disabled(&self.no_effort_models.read().unwrap(), model)
+    }
+
     /// When route `u`'s plan should be back by its usage bars, if that is still ahead; else 0.
     fn plan_back(&self, u: &Upstream, now: u64) -> u64 {
         let [claude, gpt] = *self.plan_backs.lock().unwrap();
@@ -252,7 +321,7 @@ impl Ctx {
         let low = base.to_lowercase();
         let route = (routes.iter().find(|r| r.names.iter().any(|n| n == asked)))
             .or_else(|| routes.iter().find(|r| !suffix.is_empty() && r.tier == suffix))
-            .or_else(|| routes.iter().find(|r| low.contains(r.tier)));
+            .or_else(|| routes.iter().find(|r| low.contains(r.tier) || (r.tier == "fable" && low.contains("mythos"))));
         // An empty model is Claude Code's pick: the name it sent. Fallbacks too (an empty one reached the API as "").
         let pick = |m: &str| if m.is_empty() { asked.to_string() } else { m.to_string() };
         match route {
@@ -277,9 +346,11 @@ fn serve_with(pool: Pool, gpt: chatgpt::Pool, routes: Vec<Route>, folder: PathBu
     let fail_on_limit = Arc::new(AtomicBool::new(false));
     let no_paid_fallback = Arc::new(AtomicBool::new(false));
     let compress_tool_results = Arc::new(AtomicBool::new(false));
+    let no_effort_models = Arc::new(RwLock::new(HashSet::new()));
     let (disabled, chatgpt, chatgpt_models) = (pool.disabled.clone(), gpt.accounts.clone(), gpt.models.clone());
     let listener = TcpListener::bind("127.0.0.1:0")?;
-    let url = format!("http://{}", listener.local_addr()?);
+    let local_addr = listener.local_addr()?;
+    let url = format!("http://{local_addr}");
     let token = common::random_hex(24);
     let ctx = Arc::new(Ctx {
         pool,
@@ -289,6 +360,9 @@ fn serve_with(pool: Pool, gpt: chatgpt::Pool, routes: Vec<Route>, folder: PathBu
         trajectory: common::uuid(),
         step: AtomicU64::new(0),
         sigs: Mutex::new(HashMap::new()),
+        last_ag_tools: Mutex::new(Vec::new()),
+        ag_system: Mutex::new(None),
+        ag_tools_cache: Mutex::new(None),
         routes: routes.clone(),
         // A held request may wait for hours (ccat lifts Claude Code's timeout), so an upstream that never answers
         // must fail on its own: as long as Claude Code's default wait for an answer.
@@ -309,15 +383,20 @@ fn serve_with(pool: Pool, gpt: chatgpt::Pool, routes: Vec<Route>, folder: PathBu
         wake: AtomicU64::new(0),
         plan_backs: Default::default(),
         gemini_pool: Arc::new(crate::providers::gemini_web::pool::Pool::new(crate::providers::gemini_web::dir())),
+        kiro_pool: Arc::new(crate::providers::kiro::Pool::new()),
+        local_addr,
+        no_effort_models: no_effort_models.clone(),
+        https: RwLock::new(None),
     });
     let handle = ctx.clone();
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
+            let _ = conn.set_nodelay(true);
             let ctx = ctx.clone();
             std::thread::spawn(move || serve(conn, &ctx));
         }
     });
-    Ok(Proxy { url, token, routes, disabled, chatgpt, chatgpt_models, fail_on_limit, no_paid_fallback, compress_tool_results, ctx: handle })
+    Ok(Proxy { url, token, routes, disabled, chatgpt, chatgpt_models, fail_on_limit, no_paid_fallback, compress_tool_results, no_effort_models, ctx: handle })
 }
 
 // ---------------------------------------------------------------- request dispatch
@@ -326,8 +405,18 @@ fn serve(mut s: TcpStream, ctx: &Ctx) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
     let req = match read_request(&s) {
         Ok(r) => r,
-        Err(e) => return respond_error(&mut s, &Failure { status: 400, message: format!("bad request: {e}"), retry_after: None }),
+        Err(e) => return respond_error(&mut s, &common::fail(400, format!("bad request: {e}"))),
     };
+    if req.method == "CONNECT" {
+        let state = ctx.https.read().unwrap().clone();
+        match state {
+            Some(st) => https::handle_connect(s, &req, ctx, &st),
+            None => {
+                let _ = s.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
+        return;
+    }
     // Claude Code probes connectivity with an unauthenticated `HEAD /api/hello` before its first request.
     if req.path == "/api/hello" {
         return respond(&mut s, 200, &json!({}), "");
@@ -335,39 +424,52 @@ fn serve(mut s: TcpStream, ctx: &Ctx) {
     // With an official tier Claude Code keeps its login in `authorization`, so the token comes as a custom header.
     let bearer = req.header("authorization").and_then(|a| a.strip_prefix("Bearer "));
     let authed = [req.header("x-ccat-token"), req.header("x-api-key"), bearer].contains(&Some(ctx.token.as_str()));
-    let denied = |s: &mut TcpStream| respond_error(s, &Failure { status: 401, message: "ccat proxy: wrong token".into(), retry_after: None });
+    let denied = |s: &mut TcpStream| respond_error(s, &common::fail(401, "ccat proxy: wrong token"));
     match (req.method.as_str(), req.path.split('?').next().unwrap_or("")) {
         ("POST", path @ ("/v1/messages" | "/v1/messages/count_tokens")) => {
             let body: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
-                Err(e) => return respond_error(&mut s, &Failure { status: 400, message: format!("body is not JSON: {e}"), retry_after: None }),
+                Err(e) => return respond_error(&mut s, &common::fail(400, format!("body is not JSON: {e}"))),
             };
             // Claude Code may tag a name with a context hint such as `[1m]`.
             let asked = body["model"].as_str().unwrap_or("").split('[').next().unwrap_or("").trim().to_string();
+            let shown = req.header("x-ccat-shown-model").map(str::trim).filter(|v| !v.is_empty()).unwrap_or(&asked).to_string();
+            if common::is_disabled_model(&asked) {
+                return respond_error(&mut s, &common::fail(400, format!("model \"{asked}\" is disabled and cannot be called")));
+            }
             let counted = path == "/v1/messages";
             if counted {
-                common::log(&json!({"event":"api_request","model":asked,"request_bytes":req.body.len(),"declared_tools":body["tools"].as_array().map_or(0, Vec::len)}).to_string());
+                let mut entry = json!({"event":"api_request","model":asked,"request_bytes":req.body.len(),"declared_tools":body["tools"].as_array().map_or(0, Vec::len)});
+                if let Some(t) = body["thread"]["type"].as_str() {
+                    entry["thread"] = json!(t);
+                }
+                common::log(&entry.to_string());
             }
 
             // In order, and only while nothing has reached Claude Code: a stream that breaks halfway can't start over.
             // Every try out of quota: the request waits, open, until one can run (or Claude Code stops waiting), so an
             // agent pauses at a usage limit instead of stopping.
-            let hold = !ctx.fail_on_limit.load(Ordering::Relaxed);
             let mut held: Option<Held> = None;
             // The request with its tool results cleaned, for the third-party tries; built once (see `compress`).
             let mut cleaned: Option<(Req, Value)> = None;
             let mut passes = 0u32;
             loop {
+                // Observe changes during an upstream attempt as well as while sleeping.
+                let wake_at = ctx.wake.load(Ordering::Acquire);
+                let hold = !ctx.fail_on_limit.load(Ordering::Relaxed);
                 // Resolved on every pass: a route changed in Settings reaches a request already waiting.
                 let (up, model, tier, fallbacks) = ctx.resolve(&asked);
-                let chain: Vec<(Upstream, String)> = std::iter::once((up, model)).chain(fallbacks).collect();
+                let chain: Vec<(Upstream, String)> = std::iter::once((up, model))
+                    .chain(fallbacks)
+                    .filter(|(_, m)| !common::is_disabled_model(m))
+                    .collect();
+                if chain.is_empty() {
+                    return respond_error(&mut s, &common::fail(400, format!("model \"{asked}\" is disabled and cannot be called")));
+                }
                 if !chain.iter().any(|(u, _)| *u == Upstream::Official || authed) {
                     return denied(&mut s);
                 }
                 let tries = pick_tries(chain, authed, ctx.no_paid_fallback.load(Ordering::Relaxed), &ctx.breaker);
-                // Free-tier refusals can also mean client admission, not exhausted device quota.
-                // Surface the error after fallbacks instead of keeping a spinner open for hours.
-                let hold = hold && !tries.iter().all(|(u, _)| matches!(u, Upstream::OpenAi { free: true, .. }));
                 if cleaned.is_none() && ctx.compress_tool_results.load(Ordering::Relaxed) && tries.iter().any(|(u, _)| *u != Upstream::Official) {
                     let mut b = body.clone();
                     let saved = compress::tool_results(&mut b);
@@ -391,14 +493,22 @@ fn serve(mut s: TcpStream, ctx: &Ctx) {
                         _ => (&req, &body),
                     };
                     let key = format!("{u:?}");
+                    if counted && *u != Upstream::Official && is_thread_continue(bd) {
+                        let f = common::fail(
+                            400,
+                            "message-threads continuation is not supported on this route; resend the full conversation with thread.type = \"create\"",
+                        );
+                        common::log(&format!("{asked} [{tier}]: rejecting thread.continue on {u:?} so client resends full conversation"));
+                        return respond_error(&mut s, &f);
+                    }
                     // The half-open probe is claimed only now, by a try that runs (the verdict can't skip it: a request is never failed untried).
                     ctx.breaker.allow(&key);
-                    let result = run(&mut s, ctx, rq, bd, &asked, u, m, tier, counted, may_fail);
+                    let result = run(&mut s, ctx, rq, bd, &shown, u, m, tier, counted, may_fail);
                     // Only a 5xx (or a timeout / connection error, which come back as 502) counts against the provider.
                     // ponytail: the last try's `Ok` may be an upstream 5xx passed straight through, so it neither trips
                     // nor closes the breaker: a provider only ever used last stays as it was. `Ok` carries no status.
                     match &result {
-                        Err(f) if f.status >= 500 => ctx.breaker.fail(&key),
+                        Err(f) if f.status >= 500 && !f.model_stop => ctx.breaker.fail(&key),
                         Ok(()) if last => {}
                         _ => ctx.breaker.ok(&key),
                     }
@@ -419,19 +529,33 @@ fn serve(mut s: TcpStream, ctx: &Ctx) {
                     }
                 }
                 let Some(last) = fails.last() else { return };
-                if fails.iter().any(|f| f.status != 429) {
+                // Waiting heals usage limits, overloaded servers (503/529), and lost internet / unreachable upstreams;
+                // anything else (a bad request, a refusal) won't, so it goes back to Claude Code.
+                if !hold || tries.iter().zip(&fails).any(|((upstream, _), f)| !waitable(upstream, f)) {
                     return respond_error(&mut s, last);
                 }
                 // When each route should be back: what it said, else what the tray's usage shows for its plan (the
-                // 5-hour reset, or the weekly one once the week is used up), else unknown. The request waits for the
-                // soonest; a route with no idea (Claude's bare "429 Error" can pass in seconds) is tried again soon,
-                // backing off 15 s, 30 s, 60 s … and every route at least every 5 minutes.
+                // 5-hour reset, or the weekly one once the week is used up), else unknown. Offline / transport errors
+                // never borrow a stale plan reset; they probe again quickly (5 s, 10 s, 20 s, 30 s).
                 let now = crate::now();
-                let backs: Vec<u64> = tries.iter().zip(&fails).map(|((u, _), f)| f.retry_after.map(|r| now + r).unwrap_or_else(|| ctx.plan_back(u, now))).collect();
-                let soon = 15u64 << passes.min(4);
+                let any_network = fails.iter().any(|f| f.network);
+                let all_network = fails.iter().all(|f| f.network);
+                let backs: Vec<u64> = tries
+                    .iter()
+                    .zip(&fails)
+                    .map(|((u, _), f)| if f.network { 0 } else { f.retry_after.map(|r| now + r).unwrap_or_else(|| ctx.plan_back(u, now)) })
+                    .collect();
+                let (soon, min_wait, max_wait) = if any_network { (5u64 << passes.min(3), 5, 30) } else { (15u64 << passes.min(4), 15, 300) };
                 passes += 1;
-                let wait = backs.iter().map(|b| if *b > now { b - now } else { soon }).min().unwrap_or(soon).clamp(15, 300);
-                common::log(&format!("{asked} [{tier}]: every route is at its usage limit; holding the request, next try in {wait}s"));
+                let wait = backs.iter().map(|b| if *b > now { b - now } else { soon }).min().unwrap_or(soon).clamp(min_wait, max_wait);
+                let why = if all_network {
+                    "no internet connection / upstream unreachable"
+                } else if any_network {
+                    "routes are at usage limits or unreachable"
+                } else {
+                    "every route is at its usage limit"
+                };
+                common::log(&format!("{asked} [{tier}]: {why}; holding the request, next try in {wait}s"));
                 // Tell the usage window what this tier waits for, and when each route should be back.
                 if !tier.is_empty() {
                     let waiting = tries.iter().zip(&backs).map(|((u, m), b)| (hop(u, m), *b)).collect();
@@ -445,7 +569,7 @@ fn serve(mut s: TcpStream, ctx: &Ctx) {
                         held = Some(Held { ctx, tier });
                     }
                 }
-                if !still_waiting(&s, wait, &ctx.wake) {
+                if !still_waiting(&s, wait, &ctx.wake, wake_at) {
                     common::log(&format!("{asked} [{tier}]: Claude Code stopped waiting; request dropped"));
                     return;
                 }
@@ -462,13 +586,13 @@ fn serve(mut s: TcpStream, ctx: &Ctx) {
             Err(e) => respond(&mut s, 400, &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } }), ""),
         },
         // No server-initiated stream and no sessions: the MCP spec's answer for both is 405.
-        ("GET" | "DELETE", "/mcp") => respond_error(&mut s, &Failure { status: 405, message: "no SSE stream".into(), retry_after: None }),
+        ("GET" | "DELETE", "/mcp") => respond_error(&mut s, &common::fail(405, "no SSE stream")),
         // Anything else Claude Code asks its API for, with its own login, goes to the real one.
         _ if bearer.is_some_and(|b| b != ctx.token) => drop(forward(&mut s, &ctx.http, &req, &anthropic_api(), None, req.body.clone(), None, Fail::Never)),
         _ if !authed => denied(&mut s),
         _ => {
             common::log(&format!("404 {} {} (Claude Code asked for something the proxy doesn't serve)", req.method, req.path));
-            respond_error(&mut s, &Failure { status: 404, message: format!("ccat proxy has no {} {}", req.method, req.path), retry_after: None })
+            respond_error(&mut s, &common::fail(404, format!("ccat proxy has no {} {}", req.method, req.path)))
         }
     }
 }
@@ -481,18 +605,24 @@ fn pick_tries(chain: Vec<(Upstream, String)>, authed: bool, no_paid: bool, break
     let all: Vec<_> = chain
         .into_iter()
         .enumerate()
-        .filter(|(n, (u, _))| (*u == Upstream::Official || authed) && (*n == 0 || !(no_paid && matches!(u, Upstream::Endpoint { .. } | Upstream::OpenAi { free: false, .. }))))
+        .filter(|(n, (u, m))| (*u == Upstream::Official || authed) && (*n == 0 || !(no_paid && paid(u, m))))
         .map(|(_, t)| t)
         .collect();
     let ready: Vec<_> = all.iter().filter(|(u, _)| !breaker.is_open(&format!("{u:?}"))).cloned().collect();
     if ready.is_empty() { all } else { ready }
 }
 
+/// Whether a route spends money: a keyed endpoint, unless the model is free by its name (OpenRouter's `…:free`,
+/// or a stealth model, which OpenRouter serves at no charge).
+fn paid(u: &Upstream, model: &str) -> bool {
+    let free_name = crate::providers::openai::is_free(model) || model.starts_with("stealth/");
+    matches!(u, Upstream::Endpoint { .. } | Upstream::OpenAi { free: false, .. }) && !free_name
+}
+
 /// Sleeps `secs` while Claude Code keeps the connection open; false as soon as it closes it (Esc, or a timeout). Ends
 /// early when `wake` moves: a route came back.
-fn still_waiting(s: &TcpStream, secs: u64, wake: &AtomicU64) -> bool {
+fn still_waiting(s: &TcpStream, secs: u64, wake: &AtomicU64, at: u64) -> bool {
     let until = std::time::Instant::now() + Duration::from_secs(secs);
-    let at = wake.load(Ordering::Relaxed);
     if s.set_nonblocking(true).is_err() {
         return false;
     }
@@ -500,26 +630,52 @@ fn still_waiting(s: &TcpStream, secs: u64, wake: &AtomicU64) -> bool {
         match s.peek(&mut [0u8; 1]) {
             Ok(0) => break false,
             Err(e) if e.kind() != io::ErrorKind::WouldBlock => break false,
-            _ if std::time::Instant::now() >= until || wake.load(Ordering::Relaxed) != at => break true,
-            _ => std::thread::sleep(Duration::from_secs(2)),
+            _ if std::time::Instant::now() >= until || wake.load(Ordering::Acquire) != at => break true,
+            _ => {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(left.min(Duration::from_secs(2)));
+            }
         }
     };
     open && s.set_nonblocking(false).is_ok()
+}
+
+fn is_thread_continue(body: &Value) -> bool {
+    body["thread"]["type"].as_str() == Some("continue")
+        || body["thread"]["previous_message_id"].as_str().is_some_and(|s| !s.is_empty())
+}
+
+fn strip_effort(body: &Value) -> Value {
+    let mut b = body.clone();
+    if let Some(obj) = b.as_object_mut() {
+        obj.remove("reasoning_effort");
+        obj.remove("thinking");
+        if let Some(oc) = obj.get_mut("output_config").and_then(Value::as_object_mut) {
+            oc.remove("effort");
+            if oc.is_empty() {
+                obj.remove("output_config");
+            }
+        }
+    }
+    b
 }
 
 /// Runs a request on one upstream. With `may_fail` a failure that left nothing written comes back as `Err`
 /// (so a fallback can take over); without, it answers Claude Code with the upstream's own error.
 #[allow(clippy::too_many_arguments)]
 fn run(s: &mut TcpStream, ctx: &Ctx, req: &Req, body: &Value, asked: &str, up: &Upstream, model: &str, tier: &'static str, counted: bool, may_fail: Fail) -> Result<(), Failure> {
+    let no_effort = ctx.effort_disabled(model);
+    let stripped = no_effort.then(|| strip_effort(body));
+    let body = stripped.as_ref().unwrap_or(body);
     match up {
         Upstream::Official => {
             let meter = counted.then_some((tier, "Claude", model));
-            forward(s, &ctx.http, req, &anthropic_api(), None, upstream_body(body, &req.body, model, false), meter, may_fail)
+            forward(s, &ctx.http, req, &anthropic_api(), None, upstream_body_opts(body, &req.body, model, false, no_effort), meter, may_fail)
         }
         Upstream::Endpoint { name, url, key } => {
             let base = url.trim().trim_end_matches('/');
             let meter = counted.then_some((tier, name.as_str(), model));
-            forward(s, &ctx.http, req, base.strip_suffix("/v1").unwrap_or(base), Some(key), upstream_body(body, &req.body, model, true), meter, may_fail)
+            forward(s, &ctx.http, req, base.strip_suffix("/v1").unwrap_or(base), Some(key), upstream_body_opts(body, &req.body, model, true, no_effort), meter, may_fail)
         }
         Upstream::OpenAi { .. } if !counted => {
             respond(s, 200, &json!({ "input_tokens": ctx.estimate("openai", body) }), "");
@@ -581,8 +737,30 @@ impl Fail {
         match self {
             Fail::Never => false,
             Fail::Fallback => worth_falling_back(status),
-            Fail::Limit => status == 429,
+            // The last route may hand back what waiting heals: a limit, or a server with no capacity right now.
+            Fail::Limit => status == 429 || status == 503 || status == 529,
         }
+    }
+
+    pub(crate) fn takes_failure(self, f: &Failure) -> bool {
+        match self {
+            Fail::Never => false,
+            Fail::Fallback => f.network || worth_falling_back(f.status),
+            Fail::Limit => f.network || self.takes(f.status),
+        }
+    }
+}
+
+/// A failure that passes by itself: lost internet / transport error, a usage limit, or an overloaded upstream.
+fn waitable(upstream: &Upstream, f: &Failure) -> bool {
+    if f.network {
+        return true;
+    }
+    match f.status {
+        429 if *upstream == Upstream::Antigravity => f.retry_after.is_some(),
+        429 if matches!(upstream, Upstream::OpenAi { free: true, .. }) => false,
+        429 | 503 | 529 => true,
+        _ => false,
     }
 }
 
@@ -613,8 +791,9 @@ pub(crate) fn system_parts(req: &Value) -> Vec<Value> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use super::http::upstream_body;
     use super::sse::{untag, weigh, Tx, DEFAULT_RATIO, IMAGE_TOKENS};
-    use crate::providers::antigravity::proxy::{build, declarations, function_response};
+    use crate::providers::antigravity::proxy::{build_as, declarations, function_response};
     use crate::providers::chatgpt::proxy::{response_input, response_tools, responses_body, Hints};
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
     use std::io::Read;
@@ -701,6 +880,9 @@ pub(crate) mod tests {
             trajectory: "traj".into(),
             step: AtomicU64::new(0),
             sigs: Mutex::new(HashMap::new()),
+        last_ag_tools: Mutex::new(Vec::new()),
+            ag_system: Mutex::new(None),
+            ag_tools_cache: Mutex::new(None),
             routes: Default::default(),
             http: ureq::Agent::new_with_defaults(),
             folder: PathBuf::new(),
@@ -713,6 +895,10 @@ pub(crate) mod tests {
             wake: AtomicU64::new(0),
             plan_backs: Default::default(),
             gemini_pool: Arc::new(crate::providers::gemini_web::pool::Pool::new(crate::providers::gemini_web::dir())),
+            kiro_pool: Arc::new(crate::providers::kiro::Pool::new()),
+            local_addr: "127.0.0.1:0".parse().unwrap(),
+            no_effort_models: Default::default(),
+            https: Default::default(),
         }
     }
 
@@ -756,6 +942,7 @@ pub(crate) mod tests {
                         { "text": "Here is your cat." },
                         { "inlineData": { "mimeType": "image/jpeg", "data": "/9j/AA==" } } ] }, "finishReason": "STOP" }] } })])),
                     "quota" =>(429, r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"exhausted","details":[{"retryDelay":"90s"}]}}"#.to_string()),
+                    "bare-429" => (429, r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted (e.g. check quota)."}}"#.to_string()),
                     "inband" => (200, sse(&[json!({ "error": { "code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota" } })])),
                     "empty" => (200, sse(&[json!({ "response": { "candidates": [{ "content": { "parts": [{ "text": " " }] }, "finishReason": "STOP" }] } })])),
                     _ => (200, ok.clone()),
@@ -801,7 +988,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ag_routing_spends_the_earliest_expiring_usable_quota() {
+    fn ag_routing_equal_allowance_spends_the_soonest_weekly_reset() {
         let (url, seen) = fake_upstream(reply());
         let proxy = serve_pool(Pool::fake(&url, &["first", "weekly", "short", "exhausted"]), Vec::new(), PathBuf::new()).unwrap();
         proxy.recheck(&ag_usage(&[
@@ -812,7 +999,7 @@ pub(crate) mod tests {
         ]));
         let req = json!({ "model": "gemini-test", "messages": [{ "role": "user", "content": "new chat" }] });
         assert_eq!(post(&proxy, &proxy.token, &req).0, 200);
-        assert_eq!(*seen.lock().unwrap(), ["short p-short"], "a 5h reset in 5 minutes wins over a week in 15 minutes; an exhausted account is never tried");
+        assert_eq!(*seen.lock().unwrap(), ["weekly p-weekly"], "same allowance left: the week that resets in 15 minutes goes first (use it or lose it); an exhausted account is never tried");
     }
 
     #[test]
@@ -972,8 +1159,8 @@ pub(crate) mod tests {
         assert_eq!(status, 200, "{text}");
         assert!(t.elapsed() < Duration::from_secs(10), "well before the 15 s floor");
 
-        // Holding doesn't touch any other error: Claude Code still gets the upstream's own answer.
-        for (code, who) in [(400, "bad"), (503, "down")] {
+        // Errors outside the hold policy still go back to Claude Code.
+        for (code, who) in [(400, "bad"), (502, "gateway")] {
             proxy.routes.write().unwrap()[0].upstream = ep(who, fake_endpoint(code, who));
             let (status, text) = post(&proxy, &proxy.token, &body);
             assert_eq!(status, code);
@@ -982,15 +1169,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_held_request_uses_a_fallback_added_in_settings() {
+        let _files = crate::tests::CONFIG_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let ep = |name: &'static str, status| crate::Provider {
+            name: name.into(),
+            url: fake_endpoint(status, name),
+            key: "k".into(),
+            ..Default::default()
+        };
+        let mut cfg = crate::Config::default();
+        cfg.providers = vec![ep("Busy", 429), ep("Ready", 200)];
+        cfg.tiers[2].provider = "Busy".into();
+        cfg.tiers[2].model = "m".into();
+        let mut routes: Vec<_> = crate::TIERS.iter().map(|(_, tier, _)| {
+            route(tier, &[], Upstream::Official, "")
+        }).collect();
+        crate::retarget(&mut routes, &cfg.tiers, &cfg.providers, &cfg.claude_models, false);
+        crate::save(&cfg, &Value::Null).unwrap();
+        let proxy = serve_pool(Pool::fake("http://127.0.0.1:1", &["a"]), routes, PathBuf::new()).unwrap();
+        proxy.fail_on_limit.store(false, Ordering::Relaxed);
+        crate::follow_config(&proxy, false);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = proxy.clone();
+        std::thread::spawn(move || {
+            let body = json!({ "model": "m@sonnet", "max_tokens": 10, "messages": [{ "role": "user", "content": "hi" }] });
+            let _ = tx.send(post(&p, &p.token, &body));
+        });
+        let start = std::time::Instant::now();
+        while proxy.ctx.live.lock().unwrap().tiers.get("sonnet").is_none_or(|t| t.held == 0) {
+            assert!(start.elapsed() < Duration::from_secs(5), "request should be held at the usage limit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cfg.tiers[2].fallbacks.push(crate::Fallback { provider: "Ready".into(), model: "m".into() });
+        crate::save(&cfg, &Value::Null).unwrap();
+
+        let (status, body) = rx.recv_timeout(Duration::from_secs(10)).expect("the new fallback should wake the held request");
+        assert_eq!(status, 200, "{body}");
+    }
+
+    #[test]
     fn a_held_request_stops_waiting_when_claude_code_hangs_up() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (server, _) = l.accept().unwrap();
         let wake = AtomicU64::new(0);
-        assert!(still_waiting(&server, 0, &wake), "open: keep holding");
+        assert!(still_waiting(&server, 0, &wake, 0), "open: keep holding");
         drop(client);
         let t = std::time::Instant::now();
-        assert!(!still_waiting(&server, 60, &wake), "closed: give up");
+        assert!(!still_waiting(&server, 60, &wake, 0), "closed: give up");
         assert!(t.elapsed() < Duration::from_secs(5), "at once, not after the wait");
     }
 
@@ -1395,6 +1622,36 @@ Content-Length: {}
     }
 
     #[test]
+    fn antigravity_reuses_the_generation_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut connections = 0;
+            let mut requests = 0;
+            for mut s in listener.incoming().flatten() {
+                connections += 1;
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                while read_request(&s).is_ok() {
+                    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nOK\n").unwrap();
+                    requests += 1;
+                    if requests == 2 {
+                        return connections;
+                    }
+                }
+            }
+            unreachable!()
+        });
+        let pool = Pool::fake(&url, &["a"]);
+        for _ in 0..2 {
+            let (_, mut reader) = pool.stream("gemini-test", &json!({}), false).unwrap();
+            let mut body = String::new();
+            reader.read_to_string(&mut body).unwrap();
+            assert_eq!(body, "OK\n");
+        }
+        assert_eq!(server.join().unwrap(), 1);
+    }
+
+    #[test]
     fn all_blocked_is_a_429_with_retry_after() {
         let (url, _) = fake_upstream(reply());
         let proxy = serve_pool(Pool::fake(&url, &["quota"]), Vec::new(), PathBuf::new()).unwrap();
@@ -1402,6 +1659,27 @@ Content-Length: {}
         let (status, body) = post(&proxy, &proxy.token, &req);
         assert_eq!(status, 429);
         assert!(body.contains("rate_limit_error") && body.contains("claude quota"), "{body}");
+    }
+
+    #[test]
+    fn antigravity_bare_429_does_not_hold_or_clear_the_cooldown_on_quota_refresh() {
+        let (url, seen) = fake_upstream(reply());
+        let proxy = serve_pool(Pool::fake(&url, &["bare-429"]), Vec::new(), PathBuf::new()).unwrap();
+        proxy.fail_on_limit.store(false, Ordering::Relaxed);
+        let req = json!({ "model": "gemini-test", "messages": [{ "role": "user", "content": "hi" }] });
+        let agent = common::agent(Some(Duration::from_secs(3)));
+        let response = || {
+            agent.post(format!("{}/v1/messages", proxy.url)).header("x-api-key", &proxy.token)
+                .send(req.to_string()).expect("bare 429 must return without holding the request")
+        };
+        let mut r = response();
+        assert_eq!(r.status().as_u16(), 429);
+        assert!(r.body_mut().read_to_string().unwrap().contains("without a retry time"));
+        let mut usage = ag_usage(&[("bare-429", 0.0, 300, 0.0, 90_000)]);
+        usage.antigravity.get_mut("bare-429").unwrap().fetched += 1;
+        proxy.recheck(&usage);
+        assert_eq!(response().status().as_u16(), 429);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     fn web_search_req(model: &str) -> Value {
@@ -1415,7 +1693,7 @@ Content-Length: {}
     #[test]
     fn web_search_becomes_google_grounding() {
         let ctx = ctx();
-        let (body, _) = build(&web_search_req("gemini-3.1-pro-low"), "gemini-3.1-pro-low", &ctx);
+        let (body, _) = build_as(&web_search_req("gemini-3.1-pro-low"), "gemini-3.1-pro-low", &ctx, true);
         let r = &body["request"];
         assert_eq!(r["tools"], json!([{ "googleSearch": {} }]));
         assert!(r.get("toolConfig").is_none(), "no function calling alongside grounding");
@@ -1425,7 +1703,7 @@ Content-Length: {}
         let mut mixed = web_search_req("gemini-3.1-pro-low");
         mixed["tools"].as_array_mut().unwrap().push(json!({ "name": "Read", "input_schema": { "type": "object" } }));
         assert!(web_search(&mixed).is_none());
-        let (body, _) = build(&mixed, "gemini-3.1-pro-low", &ctx);
+        let (body, _) = build_as(&mixed, "gemini-3.1-pro-low", &ctx, true);
         assert_eq!(body["request"]["tools"][0]["functionDeclarations"][0]["name"], "Read");
     }
 
@@ -1463,15 +1741,15 @@ Content-Length: {}
         let schema = json!({ "type": "object", "properties": { "n": { "type": "integer" } }, "required": ["n"], "additionalProperties": false });
         let mut req = json!({ "model": "m", "max_tokens": 100, "messages": [{ "role": "user", "content": "hi" }],
                               "output_config": { "format": { "type": "json_schema", "schema": schema } } });
-        let (body, _) = build(&req, "gemini-3.1-pro-low", &ctx);
+        let (body, _) = build_as(&req, "gemini-3.1-pro-low", &ctx, true);
         let gen = &body["request"]["generationConfig"];
         assert_eq!(gen["responseMimeType"], "application/json");
         assert_eq!(gen["responseSchema"], json!({ "type": "object", "properties": { "n": { "type": "integer" } }, "required": ["n"] }));
-        let (body, _) = build(&req, "claude-sonnet-4-6", &ctx);
+        let (body, _) = build_as(&req, "claude-sonnet-4-6", &ctx, true);
         assert!(body["request"]["generationConfig"].get("responseSchema").is_none(), "Gemini only");
         req.as_object_mut().unwrap().remove("output_config");
         req["output_format"] = json!({ "type": "json_schema", "schema": schema });
-        assert!(build(&req, "gemini-3.1-pro-low", &ctx).0["request"]["generationConfig"].get("responseSchema").is_some(), "older beta field");
+        assert!(build_as(&req, "gemini-3.1-pro-low", &ctx, true).0["request"]["generationConfig"].get("responseSchema").is_some(), "older beta field");
     }
 
     #[test]
@@ -1569,15 +1847,52 @@ Content-Length: {}
         assert_eq!(rpc(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })), (202, String::new()));
         let list: Value = serde_json::from_str(&rpc(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).1).unwrap();
         assert_eq!(list["result"]["tools"][0]["name"], "generate_image");
+        assert!(list["result"]["tools"][0]["inputSchema"]["properties"].get("size").is_some());
 
         let call = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                           "params": { "name": "generate_image", "arguments": { "prompt": "a cat", "path": "art/cat.png", "images": ["in.png"] } } });
+                           "params": { "name": "generate_image", "arguments": { "prompt": "a cat", "path": "art/cat.png", "images": ["in.png"], "aspect_ratio": "16:9", "size": "2K" } } });
         let out: Value = serde_json::from_str(&rpc(call).1).unwrap();
         let content = &out["result"]["content"];
         assert!(out["result"].get("isError").is_none(), "{out}");
         assert_eq!(content[1], json!({ "type": "image", "data": "/9j/AA==", "mimeType": "image/jpeg" }), "the final image, not the thought draft");
-        assert!(content[0]["text"].as_str().unwrap().contains("Here is your cat."));
+        let note = content[0]["text"].as_str().unwrap();
+        assert!(note.contains("Saved art/cat.jpg") && note.contains("converted extension") && note.contains("Here is your cat."), "{note}");
         assert_eq!(std::fs::read(dir.join("art/cat.jpg")).unwrap(), [0xff, 0xd8, 0xff, 0x00], "saved with the real format's extension");
+
+        // In-band 429 on account 0 ("inband") fails over cleanly to account 1 ("image") and honours imageConfig.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cap_url = format!("http://{}", listener.local_addr().unwrap());
+        let seen_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let log_reqs = seen_reqs.clone();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let req = read_request(&s).unwrap();
+                let who = req.header("authorization").unwrap_or("").trim_start_matches("Bearer ").to_string();
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                log_reqs.lock().unwrap().push(body);
+                let text = if who == "inband" {
+                    sse(&[json!({ "error": { "code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota", "details": [{ "retryDelay": "45s" }] } })])
+                } else {
+                    sse(&[json!({ "response": { "candidates": [{ "content": { "parts": [{ "inlineData": { "mimeType": "image/png", "data": "iVBORw==" } }] }, "finishReason": "STOP" }] } })])
+                };
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+            }
+        });
+        let px_failover = serve_pool(Pool::fake(&cap_url, &["inband", "image"]), Vec::new(), dir.clone()).unwrap();
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let mut r2 = agent
+            .post(format!("{}/mcp", px_failover.url))
+            .header("authorization", format!("Bearer {}", px_failover.token))
+            .send(json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                          "params": { "name": "generate_image", "arguments": { "prompt": "hero", "path": "public/hero.png", "aspect_ratio": "16:9", "size": "2K" } } }).to_string())
+            .unwrap();
+        let out2: Value = serde_json::from_str(&r2.body_mut().read_to_string().unwrap()).unwrap();
+        assert!(out2["result"].get("isError").is_none(), "{out2}");
+        assert!(out2["result"]["content"][0]["text"].as_str().unwrap().contains("Saved public/hero.png"));
+        let sent = seen_reqs.lock().unwrap();
+        assert_eq!(sent.len(), 2, "retried across accounts after in-band 429");
+        assert_eq!(sent[1]["request"]["generationConfig"]["imageConfig"], json!({ "aspectRatio": "16:9", "imageSize": "2K" }));
+        assert_eq!(sent[1]["project"], "p-image");
 
         let bad = json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "generate_image", "arguments": { "prompt": "x", "images": ["nope.png"] } } });
         let out: Value = serde_json::from_str(&rpc(bad).1).unwrap();
@@ -1667,7 +1982,7 @@ Content-Length: {}
     }
 
     pub(crate) fn model(slug: &str, efforts: &[&str], default: &str) -> chatgpt::ChatgptModel {
-        chatgpt::ChatgptModel { slug: slug.into(), name: slug.into(), efforts: efforts.iter().map(|e| e.to_string()).collect(), default_effort: default.into() }
+        chatgpt::ChatgptModel { slug: slug.into(), name: slug.into(), efforts: efforts.iter().map(|e| e.to_string()).collect(), default_effort: default.into(), fast: None, ..Default::default() }
     }
 
     #[test]
@@ -1986,6 +2301,56 @@ Content-Length: {}
         assert!(seen[n - 1].1.get("prompt_cache_key").is_none() && seen[n].1.get("prompt_cache_key").is_none());
     }
 
+    #[test]
+    fn chatgpt_fast_mode_sends_priority_tier_and_drops_when_refused() {
+        // Legacy: sends `service_tier: "priority"` and `x-codex-routing-hint: model=gpt-test;tier=priority`, followed live.
+        let (url, seen) = capture_server();
+        let proxy = gpt_proxy(&url, &["cx1"], vec![chatgpt::ChatgptModel { fast: Some(true), ..model("gpt-test", &["low"], "low") }]);
+        proxy.set_chatgpt_fast(true);
+        assert_eq!(post(&proxy, &proxy.token, &gpt_req(false)).0, 200);
+        proxy.set_chatgpt_fast(false);
+        assert_eq!(post(&proxy, &proxy.token, &gpt_req(false)).0, 200);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen[0].2["service_tier"], "priority");
+            assert_eq!(header(&seen[0].1, "x-codex-routing-hint"), Some("model=gpt-test;tier=priority"));
+            assert!(seen[1].2.get("service_tier").is_none());
+            assert_eq!(header(&seen[1].1, "x-codex-routing-hint"), Some("model=gpt-test"));
+        }
+
+        // Catalog says the model has no priority tier (`fast: Some(false)`): omitted upfront without a 400 round-trip.
+        let (url, seen) = capture_server();
+        let proxy = gpt_proxy(&url, &["cx1"], vec![chatgpt::ChatgptModel { fast: Some(false), ..model("gpt-test", &["low"], "low") }]);
+        proxy.set_chatgpt_fast(true);
+        assert_eq!(post(&proxy, &proxy.token, &gpt_req(false)).0, 200);
+        {
+            let seen = seen.lock().unwrap();
+            assert!(seen[0].2.get("service_tier").is_none());
+            assert_eq!(header(&seen[0].1, "x-codex-routing-hint"), Some("model=gpt-test"));
+        }
+
+        // Official or Legacy refusing `service_tier`: dropped for that model, retried immediately without blocking the account.
+        for err in [
+            json!({ "error": { "code": "subscription_sharing_unsupported_capability", "message": "no", "param": "service_tier" } }),
+            json!({ "error": { "code": "invalid_request_error", "message": "Unsupported service_tier: priority" } }),
+        ] {
+            let (url, seen) = fake_responses(move |_, body, _| {
+                if body.get("service_tier").is_some() {
+                    return (400, err.to_string());
+                }
+                (200, gpt_text(&["ok"]))
+            });
+            let proxy = gpt_proxy(&url, &["good"], vec![model("gpt-test", &["low"], "low")]);
+            proxy.set_chatgpt_fast(true);
+            assert_eq!(post(&proxy, &proxy.token, &gpt_req(false)).0, 200);
+            assert_eq!(post(&proxy, &proxy.token, &gpt_req(false)).0, 200);
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 3, "refused once, retried once, then remembered");
+            assert_eq!(seen[0].1["service_tier"], "priority");
+            assert!(seen[1].1.get("service_tier").is_none() && seen[2].1.get("service_tier").is_none());
+        }
+    }
+
     /// What a fake backend saw: (path, headers, decoded body); `zstd` bodies are decompressed first.
     type Captured = Arc<Mutex<Vec<(String, Vec<(String, String)>, Value)>>>;
 
@@ -2119,6 +2484,83 @@ Content-Length: {}
         assert!((6000..=7200).contains(&wait), "blocked until the reset OpenAI named, not a guess: {wait}");
     }
 
+    #[test]
+    fn dual_login_accounts_fail_over_between_codex_and_official_and_isolate_per_account_fast_mode() {
+        // 1. Model gated on Codex (`cx_a` 400 "newer version") fails over to Official (`of_a`) on the SAME account,
+        //    and remembers it so Turn 2 goes straight to `of_a`.
+        let (url, seen) = fake_responses(|who, _, _| match who {
+            "cx_a" => (400, json!({ "error": { "message": "model gpt-test requires a newer version of Codex" } }).to_string()),
+            "of_a" => (200, gpt_text(&["from official"])),
+            _ => (500, "unexpected".into()),
+        });
+        let proxy = gpt_proxy(&url, &["dual_a", "dual_b"], Vec::new());
+        let (status, body) = post_h(&proxy, &[("x-claude-code-session-id", "s-dual")], &gpt_req(false));
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("from official"));
+        // Turn 2 skips `cx_a` completely because `(codex, gpt-test)` was marked unsupported.
+        let (status, _) = post_h(&proxy, &[("x-claude-code-session-id", "s-dual")], &gpt_req(false));
+        assert_eq!(status, 200);
+        let tokens: Vec<String> = seen.lock().unwrap().iter().map(|(w, _)| w.clone()).collect();
+        assert_eq!(tokens, ["cx_a", "of_a", "of_a"]);
+
+        // 2. Plan-wide `usage_limit_reached` on Account A skips Official on Account A and jumps straight to Account B.
+        let (url, seen) = fake_responses(|who, _, _| match who {
+            "cx_a" => (429, json!({ "error": { "type": "usage_limit_reached", "message": "plan out", "resets_in_seconds": 600 } }).to_string()),
+            "of_a" => panic!("must not waste a request on Official when the plan itself is exhausted"),
+            "cx_b" => (200, gpt_text(&["from b"])),
+            _ => (500, "unexpected".into()),
+        });
+        let proxy = gpt_proxy(&url, &["dual_a", "dual_b"], Vec::new());
+        let (status, body) = post(&proxy, &proxy.token, &gpt_req(false));
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("from b"));
+        let tokens: Vec<String> = seen.lock().unwrap().iter().map(|(w, _)| w.clone()).collect();
+        assert_eq!(tokens, ["cx_a", "cx_b"]);
+
+        // 3. Per-account Fast Mode: Account A has `fast = true`, Account B has `fast = false`.
+        let (url, seen) = fake_responses(|who, _, _| match who {
+            "cx_a" => (503, json!({ "error": { "message": "busy" } }).to_string()),
+            _ => (200, gpt_text(&["ok"])),
+        });
+        let proxy = gpt_proxy(&url, &["cx_a", "cx_b"], vec![chatgpt::ChatgptModel { fast: Some(true), ..model("gpt-test", &["low"], "low") }]);
+        {
+            let mut accts = proxy.chatgpt.write().unwrap();
+            accts[0].fast = true;
+            accts[1].fast = false;
+        }
+        let (status, _) = post(&proxy, &proxy.token, &gpt_req(false));
+        assert_eq!(status, 200);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].1["service_tier"], "priority", "Account A requested Fast mode");
+        assert!(seen[1].1.get("service_tier").is_none(), "Account B kept Fast mode off");
+    }
+
+    #[test]
+    fn multi_turn_toolless_continuation_retains_cached_tools_for_prompt_cache_reuse() {
+        let (url, seen) = fake_responses(|_, _, _| (200, gpt_text(&["ok"])));
+        let proxy = gpt_proxy(&url, &["cx1"], Vec::new());
+        let mut req1 = gpt_req(false);
+        req1["system"] = json!("Same instructions");
+        req1["tools"] = json!([{ "name": "Read", "description": "d", "input_schema": { "type": "object" } }]);
+        assert_eq!(post_h(&proxy, &[("x-claude-code-session-id", "sess-cache")], &req1).0, 200);
+
+        let req2 = json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 500,
+            "stream": false,
+            "system": "Same instructions",
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "ok" },
+                { "role": "user", "content": "summarize" }
+            ]
+        });
+        assert_eq!(post_h(&proxy, &[("x-claude-code-session-id", "sess-cache")], &req2).0, 200);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[1].1["tools"][0]["name"], "Read", "cached tool prefix retained");
+        assert_eq!(seen[1].1["tool_choice"], "none", "tool calls disabled on toolless continuation");
+    }
+
     fn now_secs() -> u64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
     }
@@ -2184,6 +2626,42 @@ Content-Length: {}
         let after = call("/v1/messages/count_tokens", &req(claude))["input_tokens"].as_u64().unwrap();
         println!("claude: estimate before {before}, after learning {after}, real {real}");
         assert!(near(after, real, 0.02), "after one answer the Claude estimate {after} should match the real {real}");
+    }
+
+    /// Live, agy shape: a Read tool turn comes back as Claude Code's `Read` (Gemini answers in agy's `read_file`), and
+    /// the result turn finishes. Run it under a capture proxy (HTTPS_PROXY) to compare the wire with agy's.
+    /// `cargo test -- --ignored live_agy --nocapture`
+    #[test]
+    #[ignore = "uses your real Antigravity account from the ccat config"]
+    fn live_agy_shape_tool_turn() {
+        let cfg = crate::tests::live_config();
+        let p = cfg.providers.iter().find(|p| p.antigravity && !p.accounts.is_empty()).expect("an Antigravity provider with an account in the ccat config");
+        let proxy = start(p.accounts.clone(), Vec::new(), Vec::new(), Vec::new(), std::env::temp_dir()).unwrap();
+        proxy.set_ag_legacy(false);
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let call = |body: &Value| {
+            let mut res = agent.post(format!("{}/v1/messages", proxy.url)).header("x-api-key", &proxy.token).send(body.to_string()).unwrap();
+            let status = res.status().as_u16();
+            let text = res.body_mut().read_to_string().unwrap();
+            assert_eq!(status, 200, "{text}");
+            serde_json::from_str::<Value>(&text).unwrap()
+        };
+        let tools = json!([
+            { "name": "Read", "description": "Read a file", "input_schema": { "type": "object", "properties": { "file_path": { "type": "string" } }, "required": ["file_path"] } },
+            { "name": "Grep", "description": "Search files", "input_schema": { "type": "object", "properties": { "pattern": { "type": "string" } }, "required": ["pattern"] } }]);
+        let mut messages = vec![json!({ "role": "user", "content": "Read the file C:\\notes\\todo.txt with your file tool, then tell me its first line." })];
+        let model = std::env::var("CCAT_AG_MODEL").unwrap_or_else(|_| SEARCH_MODEL.to_string());
+        let first = call(&json!({ "model": model, "max_tokens": 4096, "stream": false, "system": "be brief", "tools": tools, "messages": messages }));
+        println!("first: {first}");
+        let call_block = first["content"].as_array().unwrap().iter().find(|b| b["type"] == "tool_use").expect("a tool call").clone();
+        assert_eq!(call_block["name"], "Read", "agy's read_file maps back to Read");
+        assert!(call_block["input"]["file_path"].as_str().unwrap().ends_with("todo.txt"), "{call_block}");
+        messages.push(json!({ "role": "assistant", "content": first["content"] }));
+        messages.push(json!({ "role": "user", "content": [{ "type": "tool_result", "tool_use_id": call_block["id"], "content": "buy milk\nwalk dog" }] }));
+        let second = call(&json!({ "model": model, "max_tokens": 4096, "stream": false, "system": "be brief", "tools": tools, "messages": messages }));
+        println!("second: {second}");
+        let said: String = second["content"].as_array().unwrap().iter().filter_map(|b| b["text"].as_str()).collect();
+        assert!(said.to_lowercase().contains("milk"), "{said}");
     }
 
     /// The real `claude` CLI against this proxy over a scripted fake Cloud Code: proves Claude Code itself accepts the
@@ -2629,5 +3107,832 @@ HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
         let proxy = serve_pool(Pool::fake("http://127.0.0.1:1", &["a"]), routes, PathBuf::new()).unwrap();
         assert!(matches!(proxy.ctx.resolve("claude-sonnet-5-5").0, Upstream::GeminiWeb));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ag_routing_scopes_by_per_account_enabled_models() {
+        let (url, seen) = fake_upstream(reply());
+        let acc = |email: &str, models: &[&str]| Account {
+            email: email.into(),
+            plan: "g1-pro-tier".into(),
+            models: models.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let pool = Pool::fake_accounts(
+            &url,
+            vec![
+                acc("a@x", &["shared-model"]),
+                acc("b@x", &["shared-model", "exclusive-model"]),
+                acc("unscanned@x", &[]),
+            ],
+        );
+        let proxy = serve_pool(pool, Vec::new(), PathBuf::new()).unwrap();
+        proxy.recheck(&ag_usage(&[
+            ("a@x", 10.0, 9000, 10.0, 300_000),
+            ("b@x", 50.0, 9000, 50.0, 300_000),
+            ("unscanned@x", 0.0, 9000, 0.0, 300_000),
+        ]));
+
+        // Exclusive model: `a@x` doesn't offer it; `b@x` (known supporter) beats `unscanned@x` despite higher usage.
+        let req_ex = json!({ "model": "exclusive-model", "messages": [{ "role": "user", "content": "hi" }] });
+        assert_eq!(post(&proxy, &proxy.token, &req_ex).0, 200);
+        assert_eq!(seen.lock().unwrap().last().unwrap(), "b@x p-b@x");
+
+        // Shared model: `a@x` has lower usage than `b@x` and is offered by `a@x`, so `a@x` (known supporter) wins over both `b@x` and `unscanned@x`.
+        let req_shared = json!({ "model": "shared-model", "messages": [{ "role": "user", "content": "hi" }] });
+        assert_eq!(post(&proxy, &proxy.token, &req_shared).0, 200);
+        assert_eq!(seen.lock().unwrap().last().unwrap(), "a@x p-a@x");
+        // Verify explicitly with `a@x` vs `b@x` alone (no unscanned account).
+        let pool2 = Pool::fake_accounts(&url, vec![acc("a@x", &["shared-model"]), acc("b@x", &["shared-model", "exclusive-model"])]);
+        let proxy2 = serve_pool(pool2, Vec::new(), PathBuf::new()).unwrap();
+        proxy2.recheck(&ag_usage(&[("a@x", 10.0, 9000, 10.0, 300_000), ("b@x", 50.0, 9000, 50.0, 300_000)]));
+        seen.lock().unwrap().clear();
+        assert_eq!(post(&proxy2, &proxy2.token, &req_ex).0, 200);
+        assert_eq!(post(&proxy2, &proxy2.token, &req_shared).0, 200);
+        assert_eq!(*seen.lock().unwrap(), ["b@x p-b@x", "a@x p-a@x"]);
+    }
+
+    #[test]
+    fn ag_routing_exhausted_exclusive_supporter_ignores_non_supporting_accounts() {
+        let (url, seen) = fake_upstream(reply());
+        let acc = |email: &str, models: &[&str]| Account {
+            email: email.into(),
+            plan: "g1-pro-tier".into(),
+            models: models.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let pool = Pool::fake_accounts(&url, vec![acc("a@x", &["shared"]), acc("b@x", &["shared", "exclusive"])]);
+        let proxy = serve_pool(pool, Vec::new(), PathBuf::new()).unwrap();
+        proxy.recheck(&ag_usage(&[("a@x", 0.0, 9000, 0.0, 300_000), ("b@x", 100.0, 600, 10.0, 90_000)]));
+
+        let req_ex = json!({ "model": "exclusive", "messages": [{ "role": "user", "content": "hi" }] });
+        let (status, body) = post(&proxy, &proxy.token, &req_ex);
+        assert_eq!(status, 429, "{body}");
+        assert!(body.contains("1 usable Antigravity account(s) for exclusive"), "{body}");
+        assert!(body.contains("10m") || body.contains("9m"), "{body}");
+        assert!(seen.lock().unwrap().is_empty(), "non-supporting account a@x must never be tried");
+
+        let req_shared = json!({ "model": "shared", "messages": [{ "role": "user", "content": "hi" }] });
+        assert_eq!(post(&proxy, &proxy.token, &req_shared).0, 200);
+        assert_eq!(*seen.lock().unwrap(), ["a@x p-a@x"]);
+    }
+
+    #[test]
+    fn ag_routing_unsupported_model_fails_with_404_and_triggers_fallback() {
+        let (url, seen) = fake_upstream(reply());
+        let pool = Pool::fake_accounts(
+            &url,
+            vec![
+                Account { email: "a@x".into(), models: vec!["shared".into()], ..Default::default() },
+                Account { email: "off@x".into(), disabled: true, models: vec!["shared".into(), "exclusive".into()], ..Default::default() },
+            ],
+        );
+        // Without fallback: 404 without touching upstream.
+        let proxy = serve_pool(pool, Vec::new(), PathBuf::new()).unwrap();
+        let req = json!({ "model": "exclusive", "messages": [{ "role": "user", "content": "hi" }] });
+        let (status, body) = post(&proxy, &proxy.token, &req);
+        assert_eq!(status, 404, "{body}");
+        assert!(body.contains("No enabled Antigravity account supports exclusive"), "{body}");
+        assert!(seen.lock().unwrap().is_empty());
+
+        // With fallback: 404 on Antigravity triggers fallback endpoint.
+        let pool2 = Pool::fake_accounts(
+            &url,
+            vec![
+                Account { email: "a@x".into(), models: vec!["shared".into()], ..Default::default() },
+                Account { email: "off@x".into(), disabled: true, models: vec!["shared".into(), "exclusive".into()], ..Default::default() },
+            ],
+        );
+        let fb = Upstream::Endpoint { name: "FB".into(), url: fake_endpoint(200, "fb"), key: "k".into() };
+        let r = Route { tier: "sonnet", names: vec!["claude-sonnet-5-5".into()], upstream: Upstream::Antigravity, model: "exclusive".into(), fallbacks: vec![(fb, "fb-m".into())] };
+        let proxy2 = serve_pool(pool2, vec![r], PathBuf::new()).unwrap();
+        let (status, body) = post(&proxy2, &proxy2.token, &json!({ "model": "claude-sonnet-5-5", "messages": [{ "role": "user", "content": "hi" }] }));
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("fb says 200"), "{body}");
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ag_routing_runtime_model_refusal_skips_only_that_model_and_fails_over() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let allow_first_exclusive = Arc::new(AtomicBool::new(false));
+        let log = seen.clone();
+        let allow_flag = allow_first_exclusive.clone();
+        let ok_reply = reply();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let req = read_request(&s).unwrap();
+                let who = req.header("authorization").unwrap_or("").trim_start_matches("Bearer ").to_string();
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let model = body["model"].as_str().unwrap_or("").to_string();
+                log.lock().unwrap().push((who.clone(), model.clone()));
+                let (status, text) = if who == "first" && model == "exclusive-model" && !allow_flag.load(Ordering::Relaxed) {
+                    (403, r#"{"error":{"code":403,"message":"Permission denied: model exclusive-model is not enabled for this account"}}"#.to_string())
+                } else {
+                    (200, ok_reply.clone())
+                };
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+            }
+        });
+
+        let proxy = serve_pool(Pool::fake(&url, &["first", "second"]), Vec::new(), PathBuf::new()).unwrap();
+        let ex_req = json!({ "model": "exclusive-model", "messages": [{ "role": "user", "content": "hi" }] });
+        let other_req = json!({ "model": "other-model", "messages": [{ "role": "user", "content": "hi" }] });
+
+        // First request: `first` returns model-specific 403 -> fails over to `second`.
+        assert_eq!(post(&proxy, &proxy.token, &ex_req).0, 200);
+        // Second request for `exclusive-model`: `first` is skipped directly.
+        assert_eq!(post(&proxy, &proxy.token, &ex_req).0, 200);
+        // Request for `other-model`: `first` is still healthy & unblocked for other models!
+        assert_eq!(post(&proxy, &proxy.token, &other_req).0, 200);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("first".into(), "exclusive-model".into()),
+                ("second".into(), "exclusive-model".into()),
+                ("second".into(), "exclusive-model".into()),
+                ("first".into(), "other-model".into()),
+            ]
+        );
+
+        // Live rescan via `add_accounts` clears the runtime denial for `first`.
+        seen.lock().unwrap().clear();
+        allow_first_exclusive.store(true, Ordering::Relaxed);
+        proxy.add_accounts(&[Account { email: "first".into(), models: vec!["exclusive-model".into(), "other-model".into()], ..Default::default() }]);
+        assert_eq!(post(&proxy, &proxy.token, &ex_req).0, 200);
+        assert_eq!(*seen.lock().unwrap(), [("first".into(), "exclusive-model".into())]);
+    }
+
+    #[test]
+    fn mcp_image_generation_works_even_when_all_accounts_are_scanned_without_image_model() {
+        let (url, _) = fake_upstream(reply());
+        let dir = std::env::temp_dir().join(format!("ccat-mcp-scanned-{}", common::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = Pool::fake_accounts(
+            &url,
+            vec![Account { email: "image".into(), models: vec!["gemini-3.8-flash-high".into()], ..Default::default() }],
+        );
+        let proxy = serve_pool(pool, Vec::new(), dir.clone()).unwrap();
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": { "name": "generate_image", "arguments": { "prompt": "a cat", "path": "cat.png" } } });
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let mut res = agent.post(format!("{}/mcp", proxy.url)).header("authorization", format!("Bearer {}", proxy.token)).send(call.to_string()).unwrap();
+        assert_eq!(res.status().as_u16(), 200);
+        let out: Value = serde_json::from_str(&res.body_mut().read_to_string().unwrap()).unwrap();
+        assert!(out["result"].get("isError").is_none(), "{out}");
+        assert!(dir.join("cat.jpg").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ag_routing_respects_per_account_disabled_models_and_live_toggles() {
+        let (url, seen) = fake_upstream(reply());
+        let mut a = Account {
+            email: "a@x".into(),
+            plan: "g1-pro-tier".into(),
+            models: vec!["shared".into(), "exclusive".into()],
+            ..Default::default()
+        };
+        a.set_model_enabled("exclusive", false);
+        let b = Account {
+            email: "b@x".into(),
+            plan: "g1-pro-tier".into(),
+            models: vec!["shared".into(), "exclusive".into()],
+            ..Default::default()
+        };
+        let pool = Pool::fake_accounts(&url, vec![a, b]);
+        let proxy = serve_pool(pool, Vec::new(), PathBuf::new()).unwrap();
+        let ex_req = json!({ "model": "exclusive", "messages": [{ "role": "user", "content": "hi" }] });
+
+        // `exclusive` is turned off on `a@x`, so it routes straight to `b@x`.
+        assert_eq!(post(&proxy, &proxy.token, &ex_req).0, 200);
+        assert_eq!(*seen.lock().unwrap(), ["b@x p-b@x"]);
+
+        // Quota exhaustion on `b@x`: `a@x` has full quota for `exclusive` turned off, so wait reports 1 usable account and never touches `a@x`.
+        seen.lock().unwrap().clear();
+        proxy.recheck(&ag_usage(&[("a@x", 0.0, 9000, 0.0, 300_000), ("b@x", 100.0, 600, 10.0, 90_000)]));
+        let (status, body) = post(&proxy, &proxy.token, &ex_req);
+        assert_eq!(status, 429, "{body}");
+        assert!(body.contains("1 usable Antigravity account(s) for exclusive"), "{body}");
+        assert!(seen.lock().unwrap().is_empty());
+
+        // Turn `exclusive` off on `b@x` too via live `add_accounts`: now 404 without upstream hits.
+        proxy.recheck(&ag_usage(&[("a@x", 0.0, 9000, 0.0, 300_000), ("b@x", 0.0, 9000, 0.0, 300_000)]));
+        proxy.add_accounts(&[Account { email: "b@x".into(), disabled_models: vec!["exclusive".into()], ..Default::default() }]);
+        let (status, body) = post(&proxy, &proxy.token, &ex_req);
+        assert_eq!(status, 404, "{body}");
+        assert!(body.contains("No enabled Antigravity account supports exclusive"), "{body}");
+        assert!(seen.lock().unwrap().is_empty());
+
+        // Clearing `disabled_models` on `a@x` (empty vec!) re-enables routing to `a@x`.
+        proxy.add_accounts(&[Account { email: "a@x".into(), ..Default::default() }]);
+        assert_eq!(post(&proxy, &proxy.token, &ex_req).0, 200);
+        assert_eq!(*seen.lock().unwrap(), ["a@x p-a@x"]);
+
+        // With all supporters disabled per-model and a fallback route, fallback handles the request.
+        let mut a2 = Account { email: "a@x".into(), models: vec!["exclusive".into()], ..Default::default() };
+        a2.set_model_enabled("exclusive", false);
+        let pool2 = Pool::fake_accounts(&url, vec![a2]);
+        let fb = Upstream::Endpoint { name: "FB".into(), url: fake_endpoint(200, "fb"), key: "k".into() };
+        let r = Route { tier: "sonnet", names: vec!["claude-sonnet-5-5".into()], upstream: Upstream::Antigravity, model: "exclusive".into(), fallbacks: vec![(fb, "fb-m".into())] };
+        let proxy2 = serve_pool(pool2, vec![r], PathBuf::new()).unwrap();
+        let (status, body) = post(&proxy2, &proxy2.token, &json!({ "model": "claude-sonnet-5-5", "messages": [{ "role": "user", "content": "hi" }] }));
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("fb says 200"), "{body}");
+    }
+
+    #[test]
+    fn ag_effort_linked_base_model_routes_clamps_and_respects_per_account_toggles() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+        let fail_xhigh = Arc::new(AtomicBool::new(false));
+        let log = seen.clone();
+        let fail_flag = fail_xhigh.clone();
+        let ok_reply = reply();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let req = read_request(&s).unwrap();
+                let who = req.header("authorization").unwrap_or("").trim_start_matches("Bearer ").to_string();
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let model = body["model"].as_str().unwrap_or("").to_string();
+                let level = body["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"].as_str().unwrap_or("").to_string();
+                log.lock().unwrap().push((who, model.clone(), level));
+                let (status, text) = if model == "gemini-3.8-flash-xhigh" && fail_flag.load(Ordering::Relaxed) {
+                    (403, r#"{"error":{"code":403,"message":"Permission denied: model gemini-3.8-flash-xhigh is not enabled for this account"}}"#.to_string())
+                } else {
+                    (200, ok_reply.clone())
+                };
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+            }
+        });
+
+        let a = Account {
+            email: "a@x".into(),
+            plan: "g1-pro-tier".into(),
+            models: vec!["gemini-3.8-flash-low".into(), "gemini-3.8-flash-high".into()],
+            ..Default::default()
+        };
+        let b = Account {
+            email: "b@x".into(),
+            plan: "g1-pro-tier".into(),
+            models: vec!["gemini-3.8-flash-low".into(), "gemini-3.8-flash-high".into(), "gemini-3.8-flash-xhigh".into()],
+            ..Default::default()
+        };
+        let routes = vec![
+            Route { tier: "sonnet", names: vec!["claude-sonnet-5-5".into()], upstream: Upstream::Antigravity, model: "gemini-3.8-flash".into(), fallbacks: Vec::new() },
+            Route { tier: "haiku", names: vec!["claude-haiku-5-5".into()], upstream: Upstream::Antigravity, model: "gemini-3.8-flash-low".into(), fallbacks: Vec::new() },
+        ];
+        let proxy = serve_pool(Pool::fake_accounts(&url, vec![a, b]), routes, PathBuf::new()).unwrap();
+        proxy.set_ag_legacy(false);
+
+        let ask = |model: &str, extra: Value| {
+            let mut req = json!({ "model": model, "max_tokens": 32000, "messages": [{ "role": "user", "content": "hi" }] });
+            for (k, v) in extra.as_object().unwrap() {
+                req[k] = v.clone();
+            }
+            assert_eq!(post(&proxy, &proxy.token, &req).0, 200);
+        };
+        let last_seen = || seen.lock().unwrap().last().unwrap().clone();
+
+        // `xhigh` picks the sole supporter b@x with `thinkingLevel: XHIGH`.
+        ask("claude-sonnet-5-5", json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "xhigh" } }));
+        assert_eq!(last_seen(), ("b@x".into(), "gemini-3.8-flash-xhigh".into(), "XHIGH".into()));
+
+        // `max` clamps down (Codex-style) to `xhigh`.
+        ask("claude-sonnet-5-5", json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "max" } }));
+        assert_eq!(last_seen().1, "gemini-3.8-flash-xhigh");
+
+        // `low` sends `gemini-3.8-flash-low` (`LOW`).
+        ask("claude-sonnet-5-5", json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "low" } }));
+        let last = last_seen();
+        assert_eq!((last.1.as_str(), last.2.as_str()), ("gemini-3.8-flash-low", "LOW"));
+
+        // `thinking: disabled` clamps `minimal` up to `low` even when `output_config.effort` is left high.
+        ask("claude-sonnet-5-5", json!({ "thinking": { "type": "disabled" }, "output_config": { "effort": "high" } }));
+        let last = last_seen();
+        assert_eq!((last.1.as_str(), last.2.as_str()), ("gemini-3.8-flash-low", "LOW"));
+
+        // Omitted effort defaults to `medium`, which clamps down to `low`.
+        ask("claude-sonnet-5-5", json!({ "thinking": { "type": "adaptive" } }));
+        assert_eq!(last_seen().1, "gemini-3.8-flash-low");
+
+        // Live turning off `-xhigh` on `b@x` causes `xhigh` to clamp down to `-high`.
+        proxy.add_accounts(&[Account { email: "b@x".into(), disabled_models: vec!["gemini-3.8-flash-xhigh".into()], ..Default::default() }]);
+        ask("claude-sonnet-5-5", json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "xhigh" } }));
+        let last = last_seen();
+        assert_eq!((last.1.as_str(), last.2.as_str()), ("gemini-3.8-flash-high", "HIGH"));
+
+        // Pinned variant route (`claude-haiku-5-5` -> `gemini-3.8-flash-low`) never follows `output_config.effort`.
+        ask("claude-haiku-5-5", json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "xhigh" } }));
+        let last = last_seen();
+        assert_eq!((last.1.as_str(), last.2.as_str()), ("gemini-3.8-flash-low", "LOW"));
+
+        // Re-enable `-xhigh` and simulate runtime 403 refusal on sole `-xhigh` supporter: clamps to `-high` within the same request.
+        proxy.add_accounts(&[Account { email: "b@x".into(), ..Default::default() }]);
+        fail_xhigh.store(true, Ordering::Relaxed);
+        seen.lock().unwrap().clear();
+        ask("claude-sonnet-5-5", json!({ "thinking": { "type": "adaptive" }, "output_config": { "effort": "xhigh" } }));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("b@x".into(), "gemini-3.8-flash-xhigh".into(), "XHIGH".into()),
+                ("a@x".into(), "gemini-3.8-flash-high".into(), "HIGH".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_request_holds_while_offline_and_recovers_when_connection_returns() {
+        let dead_url = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let ep = |name: &str, url: String| Upstream::Endpoint { name: name.into(), url, key: "k".into() };
+        let body = json!({ "model": "m@sonnet", "max_tokens": 10, "messages": [{ "role": "user", "content": "hi" }] });
+
+        // 1. Offline endpoint holds cleanly and retries automatically within ~5s without external `wake`.
+        let proxy = serve_pool(Pool::fake("http://127.0.0.1:1", &["a"]), vec![route("sonnet", &["m@sonnet"], ep("Dead", dead_url.clone()), "m")], PathBuf::new()).unwrap();
+        proxy.fail_on_limit.store(false, Ordering::Relaxed);
+        let (p2, b2) = (proxy.clone(), body.clone());
+        let t = std::time::Instant::now();
+        let waiting = std::thread::spawn(move || post(&p2, &p2.token, &b2));
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!waiting.is_finished(), "offline connection error must be held, not answered with 502");
+        proxy.routes.write().unwrap()[0].upstream = ep("Good", fake_endpoint(200, "good"));
+        let (status, text) = waiting.join().unwrap();
+        assert_eq!(status, 200, "{text}");
+        assert!(text.contains("good says 200"), "{text}");
+        assert!(t.elapsed() >= Duration::from_secs(4) && t.elapsed() < Duration::from_secs(12), "elapsed: {:?}", t.elapsed());
+
+        // 2. HTTP 502 returned by an upstream server itself is not held even with wait enabled.
+        proxy.routes.write().unwrap()[0].upstream = ep("BadGw", fake_endpoint(502, "badgw"));
+        let (status, text) = post(&proxy, &proxy.token, &body);
+        assert_eq!(status, 502, "{text}");
+        assert!(text.contains("badgw says 502"), "{text}");
+
+        // 3. Antigravity offline: fast-fails with 502 when `fail_on_limit = true`, holds and recovers when `false`.
+        let px_ag = serve_pool(Pool::fake(&dead_url, &["a"]), vec![route("sonnet", &["m@sonnet"], Upstream::Antigravity, "m")], PathBuf::new()).unwrap();
+        assert_eq!(post(&px_ag, &px_ag.token, &body).0, 502);
+        px_ag.fail_on_limit.store(false, Ordering::Relaxed);
+        let (p3, b3) = (px_ag.clone(), body.clone());
+        let waiting_ag = std::thread::spawn(move || post(&p3, &p3.token, &b3));
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!waiting_ag.is_finished(), "offline Antigravity request must hold");
+        px_ag.routes.write().unwrap()[0].upstream = ep("Back", fake_endpoint(200, "ag-back"));
+        px_ag.ctx.wake.fetch_add(1, Ordering::Relaxed);
+        let (status, text) = waiting_ag.join().unwrap();
+        assert_eq!(status, 200, "{text}");
+        assert!(text.contains("ag-back says 200"), "{text}");
+
+        // 4. OpenCode Free holds on transport failure (whereas HTTP 429 still returns immediately in its own test).
+        let free_up = Upstream::OpenAi { name: "OpenCode Free".into(), url: dead_url, key: String::new(), free: true, egress: Some(Default::default()) };
+        let px_free = serve_pool(Pool::fake("http://127.0.0.1:1", &["a"]), vec![route("haiku", &["m@haiku"], free_up, "big-pickle")], PathBuf::new()).unwrap();
+        px_free.fail_on_limit.store(false, Ordering::Relaxed);
+        let haiku = json!({ "model": "m@haiku", "max_tokens": 10, "messages": [{ "role": "user", "content": "hi" }] });
+        let (p4, b4) = (px_free.clone(), haiku);
+        let waiting_free = std::thread::spawn(move || post(&p4, &p4.token, &b4));
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!waiting_free.is_finished(), "offline OpenCode Free transport error must hold");
+        px_free.routes.write().unwrap()[0].upstream = ep("Good", fake_endpoint(200, "free-back"));
+        px_free.ctx.wake.fetch_add(1, Ordering::Relaxed);
+        let (status, text) = waiting_free.join().unwrap();
+        assert_eq!(status, 200, "{text}");
+        assert!(text.contains("free-back says 200"), "{text}");
+    }
+
+    #[test]
+    fn ag_argon_quota_is_isolated_from_gemini_on_pro_and_shares_on_ultra() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let fail_argon = Arc::new(AtomicBool::new(false));
+        let log = seen.clone();
+        let fail_flag = fail_argon.clone();
+        let ok_reply = reply();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let req = read_request(&s).unwrap();
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let model = body["model"].as_str().unwrap_or("").to_string();
+                log.lock().unwrap().push(model.clone());
+                let (status, text) = if model.contains("argon") && fail_flag.load(Ordering::Relaxed) {
+                    (429, r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"exhausted","details":[{"retryDelay":"90s"}]}}"#.to_string())
+                } else {
+                    (200, ok_reply.clone())
+                };
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+            }
+        });
+
+        let now = crate::now();
+        let bar = |label: &str, used, left, window| crate::usage::Bar {
+            label: label.into(), used, resets: now + left, window, ..Default::default()
+        };
+
+        // 1. Pro plan: Gemini (5hr) 10%, Gemini (Weekly) 53%, Argon (Weekly) 100%.
+        //    `gemini-4-argon-high` must fail 429 (out of argon quota) while `gemini-4-neon-high` succeeds.
+        let pro = Account {
+            email: "pro@x".into(),
+            plan: "g1-pro-tier".into(),
+            models: vec!["gemini-4-neon-high".into(), "gemini-4-argon-high".into()],
+            ..Default::default()
+        };
+        let proxy = serve_pool(Pool::fake_accounts(&url, vec![pro]), Vec::new(), PathBuf::new()).unwrap();
+        let mut u = crate::usage::Usage::default();
+        u.antigravity.insert("pro@x".into(), crate::usage::Source {
+            fetched: now,
+            bars: vec![
+                bar("Gemini (5hr)", 10.0, 9000, crate::usage::FIVE_HOURS),
+                bar("Gemini (Weekly)", 53.0, 300_000, crate::usage::WEEK),
+                bar("Argon (Weekly)", 100.0, 300_000, crate::usage::WEEK),
+            ],
+            ..Default::default()
+        });
+        proxy.recheck(&u);
+
+        let argon_req = json!({ "model": "gemini-4-argon-high", "messages": [{ "role": "user", "content": "hi" }] });
+        let neon_req = json!({ "model": "gemini-4-neon-high", "messages": [{ "role": "user", "content": "hi" }] });
+        let (status, body) = post(&proxy, &proxy.token, &argon_req);
+        assert_eq!(status, 429, "{body}");
+        assert!(body.contains("out of argon quota"), "{body}");
+        assert!(seen.lock().unwrap().is_empty(), "exhausted argon quota should not reach upstream");
+        assert_eq!(post(&proxy, &proxy.token, &neon_req).0, 200);
+        assert_eq!(*seen.lock().unwrap(), ["gemini-4-neon-high"]);
+
+        // 2. Runtime 429 on `gemini-4-argon-high` blocks only "argon"; `gemini-4-neon-high` keeps working.
+        let pro2 = Account {
+            email: "pro2@x".into(),
+            plan: "g1-pro-tier".into(),
+            models: vec!["gemini-4-neon-high".into(), "gemini-4-argon-high".into()],
+            ..Default::default()
+        };
+        let proxy2 = serve_pool(Pool::fake_accounts(&url, vec![pro2]), Vec::new(), PathBuf::new()).unwrap();
+        fail_argon.store(true, Ordering::Relaxed);
+        seen.lock().unwrap().clear();
+        let (status, body) = post(&proxy2, &proxy2.token, &argon_req);
+        assert_eq!(status, 429, "{body}");
+        assert!(body.contains("out of argon quota"), "{body}");
+        assert_eq!(post(&proxy2, &proxy2.token, &neon_req).0, 200);
+        assert_eq!(*seen.lock().unwrap(), ["gemini-4-argon-high", "gemini-4-neon-high"]);
+
+        // 3. Ultra plan: no dedicated Argon bars, Gemini (Weekly) at 100% -> Argon falls back to Gemini and blocks too.
+        let ultra = Account {
+            email: "ultra@x".into(),
+            plan: "g1-ultra-tier".into(),
+            models: vec!["gemini-4-neon-high".into(), "gemini-4-argon-high".into()],
+            ..Default::default()
+        };
+        let proxy3 = serve_pool(Pool::fake_accounts(&url, vec![ultra]), Vec::new(), PathBuf::new()).unwrap();
+        let mut u3 = crate::usage::Usage::default();
+        u3.antigravity.insert("ultra@x".into(), crate::usage::Source {
+            fetched: now,
+            bars: vec![
+                bar("Gemini (5hr)", 10.0, 9000, crate::usage::FIVE_HOURS),
+                bar("Gemini (Weekly)", 100.0, 300_000, crate::usage::WEEK),
+            ],
+            ..Default::default()
+        });
+        proxy3.recheck(&u3);
+        fail_argon.store(false, Ordering::Relaxed);
+        seen.lock().unwrap().clear();
+        let (status, body) = post(&proxy3, &proxy3.token, &argon_req);
+        assert_eq!(status, 429, "{body}");
+        assert!(body.contains("out of argon quota"), "{body}");
+        assert!(seen.lock().unwrap().is_empty(), "Ultra-style shared Gemini exhaustion must block argon too");
+    }
+
+    #[test]
+    fn no_effort_models_and_unsupported_thinking_level_recovery() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<(String, Option<Value>)>>> = Arc::default();
+        let fail_xhigh = Arc::new(AtomicBool::new(false));
+        let log = seen.clone();
+        let fail_flag = fail_xhigh.clone();
+        let ok_reply = reply();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let req = read_request(&s).unwrap();
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let model = body["model"].as_str().unwrap_or("").to_string();
+                let tc = body["request"]["generationConfig"].get("thinkingConfig").cloned();
+                log.lock().unwrap().push((model.clone(), tc.clone()));
+                let is_xhigh = tc.as_ref().and_then(|v| v["thinkingLevel"].as_str()) == Some("XHIGH");
+                let (status, text) = if fail_flag.load(Ordering::Relaxed) && is_xhigh {
+                    (
+                        400,
+                        r#"{"error":{"code":400,"message":"Thinking level is unsupported: THINKING_LEVEL_XHIGH","status":"INVALID_ARGUMENT"}}"#.to_string(),
+                    )
+                } else {
+                    (200, ok_reply.clone())
+                };
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+            }
+        });
+
+        let acct = Account {
+            email: "a@x".into(),
+            models: vec![
+                "gemini-4-hydrogen-sonar".into(),
+                "gemini-4-hydrogen-sonar-high".into(),
+                "gemini-4-hydrogen-sonar-xhigh".into(),
+            ],
+            ..Default::default()
+        };
+        let routes = vec![route("sonnet", &["claude-sonnet-5-5"], Upstream::Antigravity, "gemini-4-hydrogen-sonar")];
+        let proxy = serve_pool(Pool::fake_accounts(&url, vec![acct]), routes, PathBuf::new()).unwrap();
+        proxy.set_ag_legacy(false);
+
+        // 1. Disabling effort for `gemini-4-hydrogen-sonar` drops `thinkingConfig` and avoids `-xhigh`.
+        proxy.no_effort_models.write().unwrap().insert("gemini-4-hydrogen-sonar".into());
+        let req = json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 4096,
+            "thinking": { "type": "adaptive" },
+            "output_config": { "effort": "xhigh" },
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        let (st, text) = post(&proxy, &proxy.token, &req);
+        assert_eq!(st, 200, "{text}");
+        assert_eq!(*seen.lock().unwrap(), [("gemini-4-hydrogen-sonar".into(), None)]);
+
+        // 2. Even without `no_effort_models`, HTTP 400 `Thinking level is unsupported: THINKING_LEVEL_XHIGH`
+        //    automatically steps down to `-high` within the same request.
+        proxy.no_effort_models.write().unwrap().clear();
+        seen.lock().unwrap().clear();
+        fail_xhigh.store(true, Ordering::Relaxed);
+        let (st2, text2) = post(&proxy, &proxy.token, &req);
+        assert_eq!(st2, 200, "{text2}");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("gemini-4-hydrogen-sonar-xhigh".into(), Some(json!({ "includeThoughts": true, "thinkingLevel": "XHIGH" }))),
+                ("gemini-4-hydrogen-sonar-high".into(), Some(json!({ "includeThoughts": true, "thinkingLevel": "HIGH" }))),
+            ]
+        );
+    }
+
+    #[test]
+    fn https_proxy_connect_mitm_and_raw_tunnel_end_to_end() {
+        let _api_lock = FAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (claude_url, claude_seen) = fake_anthropic();
+        *FAKE_API.lock().unwrap() = Some(claude_url);
+
+        let dir = std::env::temp_dir().join(format!("ccat-https-proxy-test-{}", common::random_hex(8)));
+        let (ag_url, ag_seen) = fake_upstream(reply());
+        let routes = vec![route("opus", &["claude-opus-5-5"], Upstream::Antigravity, "gemini-4-neon")];
+        let proxy = serve_pool(Pool::fake(&ag_url, &["a@x"]), routes, PathBuf::new()).unwrap();
+        let ca_path = proxy.enable_https_proxy(Some(&dir)).unwrap();
+        let ca_pem = std::fs::read_to_string(&ca_path).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        let b64: String = ca_pem
+            .lines()
+            .filter(|l| !l.contains("-----"))
+            .map(str::trim)
+            .collect();
+        let ca_der = rustls_pki_types::CertificateDer::from(base64::engine::general_purpose::STANDARD.decode(b64).unwrap());
+        roots.add(ca_der).unwrap();
+        let tls_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        // 1. Non-Anthropic CONNECT host tunnels raw TCP untouched.
+        let echo_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = echo_listener.accept() {
+                let mut buf = [0u8; 4];
+                if s.read_exact(&mut buf).is_ok() {
+                    let _ = s.write_all(&buf);
+                }
+            }
+        });
+        let mut raw = TcpStream::connect(proxy.ctx.local_addr).unwrap();
+        write!(raw, "CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n").unwrap();
+        raw.flush().unwrap();
+        let mut hdr = [0u8; 64];
+        let mut hdr_len = 0;
+        while hdr_len < hdr.len() {
+            let n = raw.read(&mut hdr[hdr_len..]).unwrap();
+            if n == 0 {
+                break;
+            }
+            hdr_len += n;
+            if hdr[..hdr_len].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(String::from_utf8_lossy(&hdr[..hdr_len]).starts_with("HTTP/1.1 200"));
+        raw.write_all(b"echo").unwrap();
+        let mut echoed = [0u8; 4];
+        raw.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"echo");
+
+        // Helper for CONNECT api.anthropic.com:443 -> TLS request -> response string.
+        let connect_anthropic = |req_str: &str| {
+            let mut tcp = TcpStream::connect(proxy.ctx.local_addr).unwrap();
+            write!(tcp, "CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n").unwrap();
+            tcp.flush().unwrap();
+            let mut h = Vec::new();
+            let mut b = [0u8; 1];
+            while !h.ends_with(b"\r\n\r\n") {
+                tcp.read_exact(&mut b).unwrap();
+                h.push(b[0]);
+            }
+            assert!(String::from_utf8_lossy(&h).starts_with("HTTP/1.1 200"));
+            let conn = rustls::ClientConnection::new(tls_cfg.clone(), rustls_pki_types::ServerName::try_from("api.anthropic.com").unwrap()).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            tls.write_all(req_str.as_bytes()).unwrap();
+            tls.flush().unwrap();
+            let mut resp = String::new();
+            let _ = tls.read_to_string(&mut resp);
+            resp
+        };
+
+        // 2. Inference request (`POST /v1/messages`) routes through the local proxy engine.
+        let msg_body = json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }).to_string();
+        let msg_req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nAuthorization: Bearer user-oauth\r\nx-ccat-token: {}\r\nContent-Length: {}\r\n\r\n{msg_body}",
+            proxy.token,
+            msg_body.len()
+        );
+        let msg_resp = connect_anthropic(&msg_req);
+        assert!(msg_resp.starts_with("HTTP/1.1 200") && msg_resp.contains("claude-opus-5-5"), "{msg_resp}");
+        assert_eq!(ag_seen.lock().unwrap().len(), 1);
+
+        // 3. Non-inference path (`GET /api/oauth/usage`) forwards to Anthropic with `x-ccat-token` stripped.
+        let oauth_req = format!(
+            "GET /api/oauth/usage HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer user-oauth\r\nx-ccat-token: {}\r\n\r\n",
+            proxy.token
+        );
+        let oauth_resp = connect_anthropic(&oauth_req);
+        assert!(oauth_resp.starts_with("HTTP/1.1 200"), "{oauth_resp}");
+        let forwarded = claude_seen.lock().unwrap();
+        assert_eq!(forwarded.len(), 1);
+        assert!(forwarded[0].1.iter().any(|(k, v)| k == "authorization" && v == "Bearer user-oauth"), "{:?}", forwarded[0].1);
+        assert!(!forwarded[0].1.iter().any(|(k, v)| k == "x-ccat-token" || v.contains(&proxy.token)), "x-ccat-token must be stripped before upstream: {:?}", forwarded[0].1);
+
+        *FAKE_API.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_malformed_function_call_does_not_hold_or_trip_breaker_and_retries_validated() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = seen.clone();
+        let mode = Arc::new(AtomicUsize::new(0)); // 0: always malformed; 1: malformed once then STOP
+        let mode_c = mode.clone();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let req = read_request(&s).unwrap();
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let n = {
+                    let mut g = seen_c.lock().unwrap();
+                    g.push(body.clone());
+                    g.len()
+                };
+                let ok_on_even = mode_c.load(Ordering::Relaxed) == 1 && n % 2 == 0;
+                let text = if ok_on_even {
+                    sse(&[json!({ "response": { "candidates": [{ "content": { "parts": [{ "text": "fixed" }] }, "finishReason": "STOP" }] } })])
+                } else {
+                    sse(&[json!({ "response": { "candidates": [{
+                        "content": { "parts": [] },
+                        "finishReason": "MALFORMED_FUNCTION_CALL",
+                        "finishMessage": "Malformed function call: call:default_api:find_by_name{DirectoryPath:\"D:\\\\x\"}"
+                    }] } })])
+                };
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+            }
+        });
+
+        let acct = Account {
+            email: "a@x".into(),
+            models: vec!["gemini-4-hydrogen-medium".into()],
+            ..Default::default()
+        };
+        let routes = vec![route("sonnet", &["claude-sonnet-5-5"], Upstream::Antigravity, "gemini-4-hydrogen-medium")];
+        let proxy = serve_pool(Pool::fake_accounts(&url, vec![acct]), routes, PathBuf::new()).unwrap();
+        proxy.set_ag_legacy(false);
+        // Enable Hold mode (`fail_on_limit = false`): MALFORMED_FUNCTION_CALL must NEVER enter the Hold loop.
+        proxy.fail_on_limit.store(false, Ordering::Relaxed);
+
+        let toolless_req = json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 256,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "find usage" }]
+        });
+        let (st, body) = post(&proxy, &proxy.token, &toolless_req);
+        assert_eq!(st, 502, "MALFORMED_FUNCTION_CALL must fail fast with 502, not hold: {body}");
+        assert!(body.contains("\"type\":\"api_error\"") && body.contains("MALFORMED_FUNCTION_CALL"), "{body}");
+        assert_eq!(seen.lock().unwrap().len(), 3, "only the 3 in-request retries should run");
+        assert!(!proxy.ctx.breaker.is_open("Antigravity"), "MALFORMED_FUNCTION_CALL must not trip circuit breaker");
+        assert!(!proxy.ctx.pool.is_flagged("a@x"), "MALFORMED_FUNCTION_CALL must not flag healthy account unstable");
+        let last_parts = seen.lock().unwrap()[1]["request"]["systemInstruction"]["parts"].as_array().unwrap().clone();
+        assert!(last_parts.iter().any(|p| p["text"].as_str().is_some_and(|t| t.contains("Do NOT call any tools"))), "retry appends no-tools reminder");
+
+        // With tools declared: retry 2 enables VALIDATED functionCallingConfig and succeeds.
+        seen.lock().unwrap().clear();
+        mode.store(1, Ordering::Relaxed);
+        let tools_req = json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 256,
+            "stream": false,
+            "tools": [{ "name": "Read", "input_schema": { "type": "object", "properties": { "file_path": { "type": "string" } } } }],
+            "messages": [{ "role": "user", "content": "read file" }]
+        });
+        let (st2, body2) = post(&proxy, &proxy.token, &tools_req);
+        assert_eq!(st2, 200, "{body2}");
+        let attempts = seen.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[0]["request"].get("toolConfig").is_none());
+        assert_eq!(attempts[1]["request"]["toolConfig"]["functionCallingConfig"]["mode"], "VALIDATED");
+    }
+
+    #[test]
+    fn non_official_routes_reject_thread_continue_immediately_and_accept_create() {
+        let (ep_url, ep_hits) = counted_endpoint(200, "ep");
+        let (ag_url, ag_seen) = fake_upstream(reply());
+        let routes = vec![
+            route("opus", &["m@opus"], ep("ThirdParty", ep_url), "m"),
+            route("sonnet", &["m@sonnet"], Upstream::Antigravity, "gemini-4-hydrogen"),
+        ];
+        let proxy = serve_pool(Pool::fake(&ag_url, &["a@x"]), routes, PathBuf::new()).unwrap();
+        // Hold mode enabled: thread.continue must still fail fast with 400 and never hold or touch upstream.
+        proxy.fail_on_limit.store(false, Ordering::Relaxed);
+
+        for asked in ["m@opus", "m@sonnet"] {
+            let cont = json!({
+                "model": asked,
+                "max_tokens": 64,
+                "thread": { "type": "continue", "previous_message_id": "msg_prev" },
+                "messages": [{ "role": "user", "content": "delta only" }]
+            });
+            let (st, body) = post(&proxy, &proxy.token, &cont);
+            assert_eq!(st, 400, "{asked}: {body}");
+            assert!(body.contains("\"type\":\"invalid_request_error\""), "{body}");
+        }
+        assert_eq!(ep_hits.load(Ordering::Relaxed), 0, "Endpoint must not be hit on thread.continue");
+        assert_eq!(ag_seen.lock().unwrap().len(), 0, "Antigravity must not be hit on thread.continue");
+        assert!(!proxy.ctx.breaker.is_open("ThirdParty"));
+        assert!(!proxy.ctx.breaker.is_open("Antigravity"));
+
+        // Immediate retry with thread.type = "create" succeeds normally on both non-Official routes.
+        for asked in ["m@opus", "m@sonnet"] {
+            let create = json!({
+                "model": asked,
+                "max_tokens": 64,
+                "thread": { "type": "create" },
+                "messages": [{ "role": "user", "content": "full history" }]
+            });
+            let (st, body) = post(&proxy, &proxy.token, &create);
+            assert_eq!(st, 200, "{asked}: {body}");
+        }
+        assert_eq!(ep_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(ag_seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn official_route_forwards_thread_continue_natively() {
+        let _api = FAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (url, seen) = fake_anthropic();
+        *FAKE_API.lock().unwrap() = Some(url);
+
+        let routes = vec![route("opus", &["claude-opus-5-5"], Upstream::Official, "claude-opus-5-5")];
+        let proxy = serve_pool(Pool::fake("http://127.0.0.1:1", &["a"]), routes, PathBuf::new()).unwrap();
+        let raw = r#"{"model":"claude-opus-5-5","max_tokens":64,"thread":{"type":"continue","previous_message_id":"msg_123"},"messages":[{"role":"user","content":"hi"}]}"#;
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let mut res = agent
+            .post(format!("{}/v1/messages", proxy.url))
+            .header("authorization", "Bearer sk-ant-oat01-login")
+            .header("anthropic-beta", "message-threads-2026-08-12")
+            .header("content-type", "application/json")
+            .send(raw)
+            .unwrap();
+        let st = res.status().as_u16();
+        let resp = res.body_mut().read_to_string().unwrap();
+        *FAKE_API.lock().unwrap() = None;
+
+        assert_eq!(st, 200, "{resp}");
+        let forwarded = seen.lock().unwrap();
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].0, raw.as_bytes());
+        assert!(forwarded[0].1.iter().any(|(k, v)| k == "anthropic-beta" && v == "message-threads-2026-08-12"));
     }
 }

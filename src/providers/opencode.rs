@@ -61,7 +61,14 @@ pub(crate) fn fetch_models(url: &str) -> Result<Vec<String>, String> {
 
 fn free_ids(v: &Value) -> Vec<String> {
     let free = |m: &Value| ["input", "output"].iter().all(|k| m["cost"]["text"][k]["price"].as_f64() == Some(0.0));
-    v["data"].as_array().into_iter().flatten().filter(|m| free(m)).filter_map(|m| m["id"].as_str().map(String::from)).collect()
+    v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| free(m))
+        .filter_map(|m| m["id"].as_str().map(String::from))
+        .filter(|id| !crate::common::is_disabled_model(id))
+        .collect()
 }
 
 struct Identity {

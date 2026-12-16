@@ -24,6 +24,7 @@ pub(crate) fn anthropic_api() -> String {
     ANTHROPIC_API.into()
 }
 
+#[derive(Clone)]
 pub(crate) struct Req {
     pub(crate) method: String,
     pub(crate) path: String,
@@ -42,7 +43,11 @@ pub(crate) fn bad(msg: &str) -> io::Error {
 }
 
 pub(crate) fn read_request(s: &TcpStream) -> io::Result<Req> {
-    let mut r = BufReader::new(s);
+    read_request_from(&mut &*s)
+}
+
+pub(crate) fn read_request_from<R: Read>(stream: &mut R) -> io::Result<Req> {
+    let mut r = BufReader::new(stream);
     let mut line = String::new();
     r.read_line(&mut line)?;
     let mut it = line.split_whitespace();
@@ -86,7 +91,7 @@ pub(crate) fn read_request(s: &TcpStream) -> io::Result<Req> {
     Ok(req)
 }
 
-pub(crate) fn respond(s: &mut TcpStream, status: u16, body: &Value, extra: &str) {
+pub(crate) fn respond(s: &mut impl Write, status: u16, body: &Value, extra: &str) {
     let body = body.to_string();
     let _ = write!(
         s,
@@ -94,24 +99,39 @@ pub(crate) fn respond(s: &mut TcpStream, status: u16, body: &Value, extra: &str)
         if status == 200 { "OK" } else { "Error" },
         body.len()
     );
+    let _ = s.flush();
 }
 
 pub(crate) fn error_kind(status: u16) -> &'static str {
     match status {
         400 => "invalid_request_error",
         401 => "authentication_error",
+        402 => "billing_error",
         403 => "permission_error",
         404 => "not_found_error",
+        409 => "conflict_error",
         413 => "request_too_large",
         429 => "rate_limit_error",
+        504 => "timeout_error",
         503 | 529 => "overloaded_error",
         _ => "api_error",
     }
 }
 
-pub(crate) fn respond_error(s: &mut TcpStream, f: &Failure) {
-    let extra = f.retry_after.map(|r| format!("Retry-After: {r}\r\n")).unwrap_or_default();
-    respond(s, f.status, &json!({ "type": "error", "error": { "type": error_kind(f.status), "message": f.message } }), &extra);
+pub(crate) fn respond_error(s: &mut impl Write, f: &Failure) {
+    let req_id = format!("req_{}", common::random_hex(12));
+    let mut extra = format!("request-id: {req_id}\r\n");
+    if let Some(r) = f.retry_after.or((f.status == 429).then_some(5)) {
+        extra.push_str(&format!(
+            "Retry-After: {r}\r\nanthropic-ratelimit-requests-remaining: 0\r\nanthropic-ratelimit-tokens-remaining: 0\r\n"
+        ));
+    }
+    respond(
+        s,
+        f.status,
+        &json!({ "type": "error", "error": { "type": error_kind(f.status), "message": f.message }, "request_id": req_id }),
+        &extra,
+    );
 }
 
 /// Drops Claude Code's per-request billing line (its `cch=` value is per request, unverified whether it varies) from `system`, so an endpoint's prompt
@@ -151,7 +171,12 @@ fn strip_billing(body: &mut Value) -> bool {
 /// number formatting, escapes); only a rewrite re-serializes `body` (which keeps its key order).
 /// ponytail: an assistant turn that was nothing but such thinking would be left empty; Claude Code always follows
 /// thinking with text or a tool call, so it hasn't come up.
+#[cfg(test)]
 pub(crate) fn upstream_body(body: &Value, raw: &[u8], model: &str, endpoint: bool) -> Vec<u8> {
+    upstream_body_opts(body, raw, model, endpoint, false)
+}
+
+pub(crate) fn upstream_body_opts(body: &Value, raw: &[u8], model: &str, endpoint: bool, force_rewrite: bool) -> Vec<u8> {
     if body.is_null() {
         return Vec::new();
     }
@@ -162,15 +187,19 @@ pub(crate) fn upstream_body(body: &Value, raw: &[u8], model: &str, endpoint: boo
         _ => true,
     };
     let blocks = || body["messages"].as_array().into_iter().flatten().filter_map(|m| m["content"].as_array()).flatten();
-    let clean = body["model"] == model && blocks().all(keeps);
+    let has_thread = endpoint && body.get("thread").is_some();
+    let clean = !force_rewrite && body["model"] == model && blocks().all(keeps);
     // The official route forwards Claude Code's exact bytes: no copy of the body unless it must be rewritten.
     if clean && !endpoint {
         return raw.to_vec();
     }
     let mut body = body.clone();
-    // Only an endpoint loses the billing line.
+    // Only an endpoint loses the billing line and message-threads metadata.
     let billed = endpoint && strip_billing(&mut body);
-    if clean && !billed {
+    if has_thread {
+        body.as_object_mut().map(|o| o.remove("thread"));
+    }
+    if clean && !billed && !has_thread {
         return raw.to_vec();
     }
     body["model"] = json!(model);
@@ -276,17 +305,22 @@ pub(crate) fn record(tier: &str, provider: &str, model: &str, usage: &Value, met
 /// and the answer, SSE included, streams back as it arrives, rate-limit headers and all. With `meter` (tier,
 /// provider, model) the answer's token usage goes to the token log.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn forward(s: &mut TcpStream, agent: &ureq::Agent, req: &Req, base: &str, key: Option<&str>, body: Vec<u8>, meter: Option<(&str, &str, &str)>, may_fail: Fail) -> Result<(), Failure> {
+pub(crate) fn forward<W: Write>(s: &mut W, agent: &ureq::Agent, req: &Req, base: &str, key: Option<&str>, body: Vec<u8>, meter: Option<(&str, &str, &str)>, may_fail: Fail) -> Result<(), Failure> {
     let started = std::time::Instant::now();
     let mut b = ureq::http::Request::builder().method(req.method.as_str()).uri(format!("{base}{}", req.path));
     for (k, v) in &req.headers {
-        let hop = matches!(k.as_str(), "host" | "content-length" | "connection" | "transfer-encoding" | "accept-encoding" | "x-ccat-token");
+        let hop = matches!(k.as_str(), "host" | "content-length" | "connection" | "transfer-encoding" | "accept-encoding" | "x-ccat-token" | "x-ccat-shown-model");
         if hop || (key.is_some() && matches!(k.as_str(), "authorization" | "x-api-key")) {
             continue;
         }
-        // An endpoint gets its key, not Claude Code's login, so the login's beta flag goes too.
+        // An endpoint gets its key, not Claude Code's login, so the login's beta flag and message-threads beta go too.
         let v = match key {
-            Some(_) if k == "anthropic-beta" => v.split(',').map(str::trim).filter(|f| !f.starts_with("oauth-")).collect::<Vec<_>>().join(","),
+            Some(_) if k == "anthropic-beta" => v
+                .split(',')
+                .map(str::trim)
+                .filter(|f| !f.starts_with("oauth-") && !f.starts_with("message-threads-"))
+                .collect::<Vec<_>>()
+                .join(","),
             _ => v.clone(),
         };
         if !v.is_empty() {
@@ -297,11 +331,11 @@ pub(crate) fn forward(s: &mut TcpStream, agent: &ureq::Agent, req: &Req, base: &
         b = b.header("x-api-key", key).header("authorization", format!("Bearer {key}"));
     }
     let sent = if body.is_empty() { b.body(()).map(|r| agent.run(r)) } else { b.body(body).map(|r| agent.run(r)) };
-    let fail = |s: &mut TcpStream, f: Failure| if may_fail.takes(f.status) { Err(f) } else { Ok(respond_error(s, &f)) };
+    let fail = |s: &mut W, f: Failure| if may_fail.takes_failure(&f) { Err(f) } else { Ok(respond_error(s, &f)) };
     let mut res = match sent {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return fail(s, Failure { status: 502, message: format!("ccat proxy → {base}: {e}"), retry_after: None }),
-        Err(e) => return fail(s, Failure { status: 400, message: format!("ccat proxy: {e}"), retry_after: None }),
+        Ok(Err(e)) => return fail(s, common::transport_fail(format!("ccat proxy → {base}: {e}"), &e)),
+        Err(e) => return fail(s, common::fail(400, format!("ccat proxy: {e}"))),
     };
     let status = res.status();
     if may_fail.takes(status.as_u16()) {
@@ -313,17 +347,24 @@ pub(crate) fn forward(s: &mut TcpStream, agent: &ureq::Agent, req: &Req, base: &
         }
         let text = res.body_mut().with_config().limit(64 << 10).read_to_string().unwrap_or_default();
         let message = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(String::from)).unwrap_or(text);
-        return Err(Failure { status: status.as_u16(), message, retry_after });
+        return Err(Failure { status: status.as_u16(), message, retry_after, network: false, model_stop: false });
     }
     let mut head = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), status.canonical_reason().unwrap_or("Status"));
+    let mut has_req_id = false;
     for (k, v) in res.headers() {
+        if k.as_str().eq_ignore_ascii_case("request-id") {
+            has_req_id = true;
+        }
         if !matches!(k.as_str(), "content-length" | "transfer-encoding" | "connection" | "content-encoding") {
             head.push_str(&format!("{k}: {}\r\n", v.to_str().unwrap_or("")));
         }
     }
+    if !has_req_id {
+        head.push_str(&format!("request-id: req_{}\r\n", common::random_hex(12)));
+    }
     let bodyless = req.method == "HEAD" || matches!(status.as_u16(), 204 | 304);
     head.push_str(if bodyless { "Connection: close\r\n\r\n" } else { "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n" });
-    if s.write_all(head.as_bytes()).is_err() || bodyless {
+    if s.write_all(head.as_bytes()).is_err() || s.flush().is_err() || bodyless {
         return Ok(());
     }
     let sse = res.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("event-stream"));
@@ -331,7 +372,7 @@ pub(crate) fn forward(s: &mut TcpStream, agent: &ureq::Agent, req: &Req, base: &
     let mut reader = res.into_body().into_reader();
     let mut buf = vec![0u8; 16 << 10];
     while let Ok(n @ 1..) = reader.read(&mut buf) {
-        let chunk = s.write_all(format!("{n:x}\r\n").as_bytes()).and_then(|_| s.write_all(&buf[..n])).and_then(|_| s.write_all(b"\r\n"));
+        let chunk = s.write_all(format!("{n:x}\r\n").as_bytes()).and_then(|_| s.write_all(&buf[..n])).and_then(|_| s.write_all(b"\r\n")).and_then(|_| s.flush());
         if chunk.is_err() {
             return Ok(()); // Claude Code hung up
         }
@@ -340,6 +381,7 @@ pub(crate) fn forward(s: &mut TcpStream, agent: &ureq::Agent, req: &Req, base: &
         }
     }
     let _ = s.write_all(b"0\r\n\r\n");
+    let _ = s.flush();
     if let (Some(m), Some((tier, provider, model))) = (tokens, meter) {
         record(tier, provider, model, &m.finish(), Meta { started, stop: None, acct: "" });
     }
@@ -384,5 +426,18 @@ mod tests {
         assert_eq!((line["acct"].as_str(), line["stop"].as_str()), (Some("work"), Some("end_turn")));
         let line = entry(5, "opus", "ChatGPT", "m", &json!({"output_tokens": 1}), &meta);
         assert!(line.get("stop").is_none(), "an unknown stop reason is left out");
+    }
+
+    #[test]
+    fn thread_is_stripped_for_endpoints_only() {
+        let raw = br#"{"model":"m","thread":{"type":"create"},"messages":[{"role":"user","content":"hi"}]}"#;
+        let parsed: Value = serde_json::from_slice(raw).unwrap();
+        let ep_bytes = upstream_body(&parsed, raw, "m", true);
+        let ep_val: Value = serde_json::from_slice(&ep_bytes).unwrap();
+        assert!(ep_val.get("thread").is_none(), "third-party endpoint must not receive thread: {ep_val}");
+        assert_eq!(ep_val["messages"], parsed["messages"]);
+
+        let official_bytes = upstream_body(&parsed, raw, "m", false);
+        assert_eq!(official_bytes, raw, "official route preserves thread byte-for-byte");
     }
 }

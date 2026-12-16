@@ -3,6 +3,7 @@
 //! prompt counts, which the `/v1/messages` compatibility route lacks), quota/balance via `/api/balance`, and web search
 //! via `/api/web_search`.
 
+use crate::settings::type_scale as ty;
 use crate::common::{self, Failure};
 use crate::providers::antigravity::proxy::messages;
 use crate::proxy::http::{record, respond, respond_error, Meta, Req};
@@ -67,6 +68,7 @@ fn tool_models(tags: &Value) -> Vec<String> {
         .flatten()
         .filter(|m| m["capabilities"].as_array().is_none_or(|c| c.iter().any(|x| x == "tools")))
         .filter_map(|m| m["name"].as_str().or(m["model"].as_str()).map(crate::bare_id))
+        .filter(|id| !crate::common::is_disabled_model(id))
         .collect();
     models.sort();
     models.dedup();
@@ -431,22 +433,14 @@ pub fn open(base_url: &str, key: Option<&str>, payload: &Value) -> Result<Box<dy
         req = req.header("Authorization", format!("Bearer {k}"));
     }
 
-    let mut res = req.send(payload.to_string()).map_err(|e| Failure {
-        status: 502,
-        message: format!("Ollama ({url}): {e}"),
-        retry_after: None,
-    })?;
+    let mut res = req.send(payload.to_string()).map_err(|e| crate::common::transport_fail(format!("Ollama ({url}): {e}"), &e))?;
 
     let status = res.status().as_u16();
     if status == 200 {
         Ok(Box::new(BufReader::new(res.into_body().into_reader())))
     } else {
         let err_body = res.body_mut().read_to_string().unwrap_or_default();
-        Err(Failure {
-            status,
-            message: format!("Ollama returned {status}: {err_body}"),
-            retry_after: None,
-        })
+        Err(crate::common::fail(status, format!("Ollama returned {status}: {err_body}")))
     }
 }
 
@@ -460,13 +454,13 @@ impl Tx<'_> {
         for line in reader.lines() {
             let line = match line {
                 Ok(l) => l,
-                Err(e) => return Err(self.fail(Failure { status: 502, message: format!("Ollama stream broke: {e}"), retry_after: None }, Some(0))),
+                Err(e) => return Err(self.fail(crate::common::network_fail(format!("Ollama stream broke: {e}")), Some(0))),
             };
             let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
             if let Some(e) = v["error"].as_str() {
-                return Err(self.fail(Failure { status: 500, message: format!("Ollama: {e}"), retry_after: None }, None));
+                return Err(self.fail(crate::common::fail(500, format!("Ollama: {e}")), None));
             }
             let m = &v["message"];
             if let Some(t) = m["thinking"].as_str().filter(|t| !t.is_empty()) {
@@ -498,7 +492,7 @@ impl Tx<'_> {
             }
         }
         if !done {
-            return Err(self.fail(Failure { status: 502, message: "Ollama stream ended before `done`".into(), retry_after: None }, Some(0)));
+            return Err(self.fail(crate::common::fail(502, "Ollama stream ended before `done`"), Some(0)));
         }
 
         self.close()?;
@@ -524,7 +518,7 @@ pub(crate) fn ollama_messages(
     may_fail: Fail,
 ) -> Result<(), Failure> {
     if model.is_empty() {
-        respond_error(s, &Failure { status: 400, message: "no model in request".into(), retry_after: None });
+        respond_error(s, &common::fail(400, "no model in request"));
         return Ok(());
     }
     let stream = body["stream"].as_bool().unwrap_or(false);
@@ -584,7 +578,7 @@ pub(crate) fn ollama_messages(
         Ok(r) => r,
         Err(f) => {
             common::log(&format!("{model} via Ollama ({url}): {} {}", f.status, f.message));
-            if may_fail.takes(f.status) {
+            if may_fail.takes_failure(&f) {
                 return Err(f);
             }
             respond_error(s, &f);
@@ -605,7 +599,7 @@ pub(crate) fn ollama_messages(
             }
             Ok(())
         }
-        Err(Stop::Retry(f, _)) if may_fail.takes(f.status) => Err(f),
+        Err(Stop::Retry(f, _)) if may_fail.takes_failure(&f) => Err(f),
         Err(Stop::Retry(f, _)) => {
             respond_error(s, &f);
             Ok(())
@@ -636,7 +630,7 @@ pub(crate) fn page(ed: &mut crate::settings::providers::ProvidersEditor, ui: &mu
         feed.analytics(ui, g, &title);
         // Only an Ollama Cloud key has an allowance to show.
         if cloud {
-            g.item(ui, |ui| feed.limits(ui, 3, "", &feed.usage.ollama.bars, feed.usage.ollama.fetched, &feed.usage.ollama.error));
+            g.item(ui, |ui| feed.limits(ui, 3, "", &feed.usage.ollama.bars, feed.usage.ollama.fetched, &feed.usage.ollama.error, false));
         }
     });
     let n = crate::model_count(pr);
@@ -650,8 +644,8 @@ pub(crate) fn page(ed: &mut crate::settings::providers::ProvidersEditor, ui: &mu
     group(ui, |ui, g| {
         g.item(ui, |ui| {
             crate::settings::providers::field(ui, "API key", &mut pr.key, egui::Id::new("ccat-ollama-key"), true, "");
-            let link = egui::Label::new(RichText::new("Get API key").size(11.0).color(p.subtle).underline()).sense(Sense::click());
-            if ui.add(link).on_hover_text("https://ollama.com/settings/keys").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            let link = egui::Label::new(RichText::new("Get API key").size(ty::CAPTION).color(p.subtle).underline()).sense(Sense::click());
+            if ui.add(link).on_hover_text("https://ollama.com/settings/keys").clicked() {
                 crate::open_browser("https://ollama.com/settings/keys");
             }
             if pr.key.trim().is_empty() {

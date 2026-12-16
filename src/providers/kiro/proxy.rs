@@ -42,12 +42,12 @@ fn codes(text: &str, header_type: Option<&str>) -> (String, String) {
 fn classify(status: u16, text: &str, header_type: Option<&str>) -> Refused {
     let (kind, reason) = codes(text, header_type);
     let named = |s: &str| text.contains(s) || reason == s;
-    let fail = |status: u16, message: String| Failure { status, message, retry_after: None };
+    let fail = |status: u16, message: String| Failure { status, message, retry_after: None, network: false, model_stop: false };
     if named("CONTENT_LENGTH_EXCEEDS_THRESHOLD") || text.contains("Input is too long") || named("INPUT_TOO_LONG") {
         return Refused::Final(fail(400, "prompt is too long: the conversation is longer than this Kiro model's context".into()));
     }
     if named("MONTHLY_REQUEST_COUNT") || named("INSUFFICIENT_CREDITS") || named("OVERAGE_REQUEST_LIMIT_EXCEEDED") || status == 402 {
-        return Refused::Final(Failure { status: 429, message: format!("Kiro: your plan's credits are used up{}", if reason.is_empty() { String::new() } else { format!(" ({reason})") }), retry_after: super::credits_back() });
+        return Refused::Final(Failure { status: 429, message: format!("Kiro: your plan's credits are used up{}", if reason.is_empty() { String::new() } else { format!(" ({reason})") }), retry_after: super::credits_back(), network: false, model_stop: false });
     }
     if named("INVALID_MODEL_ID") {
         return Refused::Final(fail(404, "Kiro: this model is not offered to your account (INVALID_MODEL_ID)".into()));
@@ -83,7 +83,7 @@ fn open(c: &Creds, payload: &Value, attempt: u32) -> Result<Box<dyn Read + Send>
         req = req.header(k, v);
     }
     req = req.header("amz-sdk-invocation-id", common::uuid()).header("amz-sdk-request", format!("attempt={}; max=3", attempt + 1));
-    let mut res = req.send(payload.to_string()).map_err(|e| Refused::Transient(Failure { status: 502, message: format!("Kiro: {e}"), retry_after: None }))?;
+    let mut res = req.send(payload.to_string()).map_err(|e| Refused::Transient(common::transport_fail(format!("Kiro: {e}"), &e)))?;
     let status = res.status().as_u16();
     let content_type = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
     let error_type = res.headers().get("x-amzn-errortype").and_then(|v| v.to_str().ok()).map(String::from);
@@ -132,13 +132,13 @@ impl Tx<'_> {
             let frame = match frames.next_frame() {
                 Ok(Some(f)) => f,
                 Ok(None) => break,
-                Err(e) => return Err(self.fail(Failure { status: 502, message: format!("Kiro: {e}"), retry_after: None }, Some(0))),
+                Err(e) => return Err(self.fail(common::network_fail(format!("Kiro: {e}")), Some(0))),
             };
             let p = &frame.payload;
             if frame.message_type == "exception" || frame.message_type == "error" {
                 let f = match classify(500, &json!({ "__type": frame.kind, "reason": p["reason"] }).to_string(), None) {
                     Refused::Final(f) | Refused::Transient(f) => f,
-                    _ => Failure { status: 502, message: format!("Kiro: {}", frame.kind), retry_after: None },
+                    _ => common::fail(502, format!("Kiro: {}", frame.kind)),
                 };
                 return Err(self.fail(f, None));
             }
@@ -216,7 +216,7 @@ impl Tx<'_> {
                     let reason = p["reason"].as_str().unwrap_or("INVALID_STATE").to_string();
                     let f = match classify(400, &json!({ "reason": reason }).to_string(), None) {
                         Refused::Final(f) | Refused::Transient(f) => f,
-                        _ => Failure { status: 400, message: format!("Kiro refused the conversation ({reason})"), retry_after: None },
+                        _ => common::fail(400, format!("Kiro refused the conversation ({reason})")),
                     };
                     if !self.started {
                         run.invalid = Some(reason);
@@ -229,7 +229,7 @@ impl Tx<'_> {
         self.close()?;
         if !self.started && self.blocks.is_empty() && (run.stop.is_none() || !run.held.is_empty()) {
             let why = if run.held.is_empty() { "Kiro's stream ended without an answer" } else { "Kiro answered with reasoning only" };
-            return Err(self.fail(Failure { status: 502, message: why.into(), retry_after: None }, Some(0)));
+            return Err(self.fail(common::fail(502, why), Some(0)));
         }
         // Reasoning after the last visible content only matters for a tool round (it goes back with the results); at the
         // end of a turn it is dropped: as the last block it would hide the answer from `claude -p`, which reads the last one.
@@ -279,7 +279,7 @@ fn search_answer(s: &mut TcpStream, ctx: &Ctx, body: &Value, asked: &str, model:
     let (allowed, blocked) = (list("allowed_domains"), list("blocked_domains"));
     let hits = match super::web_search(c, &query) {
         Ok(h) => h,
-        Err(f) if may_fail.takes(f.status) => return Err(f),
+        Err(f) if may_fail.takes_failure(&f) => return Err(f),
         Err(f) => {
             respond_error(s, &f);
             return Ok(());
@@ -315,48 +315,204 @@ fn search_answer(s: &mut TcpStream, ctx: &Ctx, body: &Value, asked: &str, model:
     Ok(())
 }
 
-/// A Kiro route: `key` is the provider's Kiro API key ("" = Kiro CLI's login), `meta` what the catalog says of `model`.
+/// A Kiro route using `ctx.kiro_pool` (rotating across enabled Kiro accounts and automatically refreshing expired
+/// tokens over HTTPS without `kiro-cli`), with fallback to `key` (or offline auto-import if the pool is empty).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn kiro_messages(s: &mut TcpStream, ctx: &Ctx, req: &Req, body: &Value, asked: &str, model: &str, key: &str, meta: Option<&KiroModel>, tier: &str, may_fail: Fail) -> Result<(), Failure> {
     let give_up = |s: &mut TcpStream, f: Failure| {
         common::log(&format!("{model} via Kiro: {} {}", f.status, f.message));
-        if may_fail.takes(f.status) {
+        if may_fail.takes_failure(&f) {
             return Err(f);
         }
         respond_error(s, &f);
         Ok(())
     };
     if model.is_empty() {
-        respond_error(s, &Failure { status: 400, message: "no model in request".into(), retry_after: None });
+        respond_error(s, &common::fail(400, "no model in request"));
         return Ok(());
     }
     let stream = body["stream"].as_bool().unwrap_or(false);
-    let auth = super::auth();
-    let mut creds = match auth.access(key, None) {
-        Ok(c) => c,
-        Err(e) => return give_up(s, e.failure()),
+
+    // If pool has no configured accounts yet (e.g., direct test or fresh API-key-only config), populate temporary
+    // candidate from `key` or offline local auto-import (without mutating persistent settings).
+    if !ctx.kiro_pool.has_accounts() {
+        if !key.trim().is_empty() {
+            if let Ok(acc) = super::import_token_or_key(key.trim()) {
+                return kiro_with_single(s, ctx, req, body, asked, model, meta, tier, may_fail, acc.creds(), &acc.alias());
+            }
+        }
+        let offline = super::auto_import_offline();
+        if !offline.is_empty() {
+            ctx.kiro_pool.set_accounts(&offline);
+        }
+    }
+
+    let mut tried: Vec<String> = Vec::new();
+    let mut last_fail: Option<Failure> = None;
+
+    loop {
+        let (cands, wait_hint) = ctx.kiro_pool.candidates(&tried);
+        let Some((_, acc)) = cands.into_iter().next() else {
+            let f = last_fail.unwrap_or_else(|| match wait_hint {
+                Some(wait) => Failure { status: 429, message: "Kiro: every enabled account is in cooldown or at its credit limit".into(), retry_after: Some(wait), network: false, model_stop: false },
+                None => common::fail(401, "No enabled Kiro accounts. Sign in or import an account in Settings → Kiro."),
+            });
+            return give_up(s, f);
+        };
+        let acc_id = acc.stable_id();
+        let alias = acc.alias();
+        tried.push(acc_id.clone());
+
+        let mut creds = match ctx.kiro_pool.creds_for(&acc_id, None) {
+            Ok(c) => c,
+            Err(f) => {
+                if f.status == 401 {
+                    ctx.kiro_pool.mark_cooldown(&acc_id, 300);
+                }
+                last_fail = Some(f);
+                continue;
+            }
+        };
+
+        if web_search(body).is_some() {
+            match search_answer(s, ctx, body, asked, model, &creds, stream, may_fail) {
+                Ok(()) => return Ok(()),
+                Err(f) if f.status == 429 || f.status == 401 || f.status == 403 => {
+                    ctx.kiro_pool.mark_cooldown(&acc_id, f.retry_after.unwrap_or(60));
+                    last_fail = Some(f);
+                    continue;
+                }
+                Err(f) => return give_up(s, f),
+            }
+        }
+
+        let started = Instant::now();
+        let mut conversation = req.header("x-claude-code-session-id").filter(|v| !v.is_empty()).unwrap_or("").to_string();
+        let (mut strict, mut refreshed, mut retries, mut state_reset) = (false, false, 0u32, false);
+        loop {
+            let built = convert::build(body, model, meta, &creds.profile_arn, &conversation, strict);
+            let reader = match open(&creds, &built.payload, retries) {
+                Ok(r) => r,
+                Err(Refused::Token) if !refreshed && !creds.api_key => {
+                    refreshed = true;
+                    match ctx.kiro_pool.creds_for(&acc_id, Some(&creds.token)) {
+                        Ok(c) => creds = c,
+                        Err(f) => {
+                            ctx.kiro_pool.mark_cooldown(&acc_id, 300);
+                            last_fail = Some(f);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Err(Refused::Token) => {
+                    ctx.kiro_pool.mark_cooldown(&acc_id, 300);
+                    last_fail = Some(common::fail(403, format!("Kiro refused account {alias}; check or re-sign in Settings → Kiro")));
+                    break;
+                }
+                Err(Refused::Schema) if !strict => {
+                    common::log(&format!("{model} via Kiro ({alias}): tool schema refused; retrying with strict schemas"));
+                    strict = true;
+                    continue;
+                }
+                Err(Refused::State) if !state_reset => {
+                    (state_reset, conversation) = (true, String::new());
+                    continue;
+                }
+                Err(Refused::Schema) => return give_up(s, common::fail(400, "Kiro refused a tool schema (TOOL_SCHEMA_INVALID)")),
+                Err(Refused::State) => return give_up(s, common::fail(400, "Kiro refused the conversation state")),
+                Err(Refused::Transient(f)) if f.status == 429 => {
+                    ctx.kiro_pool.mark_cooldown(&acc_id, f.retry_after.unwrap_or(60));
+                    last_fail = Some(f);
+                    break;
+                }
+                Err(Refused::Transient(f)) if retries < 2 && !(f.network && may_fail.takes_failure(&f)) => {
+                    retries += 1;
+                    common::log(&format!("{model} via Kiro ({alias}): {} {}; trying again", f.status, f.message));
+                    std::thread::sleep(Duration::from_secs(retries as u64 * 2));
+                    continue;
+                }
+                Err(Refused::Final(f)) if f.status == 429 || f.status == 402 => {
+                    ctx.kiro_pool.mark_cooldown(&acc_id, f.retry_after.unwrap_or(300));
+                    last_fail = Some(f);
+                    break;
+                }
+                Err(Refused::Transient(f) | Refused::Final(f)) => return give_up(s, f),
+            };
+            let mut frames = wire::Frames::new(reader);
+            let mut run = Run::default();
+            let mut tx = Tx::new(model, asked, stream.then_some(&mut *s), &ctx.sigs);
+            match tx.run_kiro(&mut frames, &built.names, &mut run) {
+                Ok(()) => {
+                    let window = meta.map_or(200_000, KiroModel::window);
+                    let (prompt, cached, output) = match run.tokens {
+                        Some((fresh, read, _, out)) => (fresh + read, read, out),
+                        None => {
+                            let prompt = run.context_pct.map_or_else(|| ctx.estimate("kiro", body), |p| (p / 100.0 * window as f64).round() as u64);
+                            (prompt, 0, (run.out_chars as u64).div_ceil(4))
+                        }
+                    };
+                    tx.usage = (prompt, cached, output);
+                    let (usage, stop) = (tx.usage_json(), tx.stop_reason);
+                    let sent = tx.send("message_delta", json!({ "type": "message_delta", "delta": { "stop_reason": stop, "stop_sequence": null }, "usage": usage }))
+                        .and_then(|_| tx.send("message_stop", json!({ "type": "message_stop" })));
+                    let msg = tx.message();
+                    drop(tx);
+                    if let Some(c) = run.credits {
+                        common::log(&format!("{model} via Kiro ({alias}): {c:.4} credits"));
+                    }
+                    record(tier, crate::providers::KIRO_NAME, model, &msg["usage"], Meta { started, stop: msg["stop_reason"].as_str(), acct: &alias });
+                    if run.tokens.is_some() || run.context_pct.is_some() {
+                        ctx.learn("kiro", body, prompt);
+                    }
+                    if sent.is_ok() && !stream {
+                        respond(s, 200, &msg, "");
+                    }
+                    return Ok(());
+                }
+                Err(Stop::Retry(_, _)) if run.invalid.as_deref().is_some_and(|r| matches!(r, "INVALID_CONVERSATION_STATE" | "STALE_CONVERSATION")) && !state_reset => {
+                    (state_reset, conversation) = (true, String::new());
+                }
+                Err(Stop::Retry(f, _)) if f.status == 429 => {
+                    ctx.kiro_pool.mark_cooldown(&acc_id, f.retry_after.unwrap_or(60));
+                    last_fail = Some(f);
+                    break;
+                }
+                Err(Stop::Retry(f, _)) if f.status >= 500 && retries < 2 => {
+                    retries += 1;
+                    common::log(&format!("{model} via Kiro ({alias}): {}; trying again", f.message));
+                    std::thread::sleep(Duration::from_secs(retries as u64 * 2));
+                }
+                Err(Stop::Retry(f, _)) => return give_up(s, f),
+                Err(Stop::Gone) => return Ok(()),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kiro_with_single(s: &mut TcpStream, ctx: &Ctx, req: &Req, body: &Value, asked: &str, model: &str, meta: Option<&KiroModel>, tier: &str, may_fail: Fail, creds: Creds, alias: &str) -> Result<(), Failure> {
+    let give_up = |s: &mut TcpStream, f: Failure| {
+        common::log(&format!("{model} via Kiro: {} {}", f.status, f.message));
+        if may_fail.takes_failure(&f) {
+            return Err(f);
+        }
+        respond_error(s, &f);
+        Ok(())
     };
+    let stream = body["stream"].as_bool().unwrap_or(false);
     if web_search(body).is_some() {
         return search_answer(s, ctx, body, asked, model, &creds, stream, may_fail);
     }
     let started = Instant::now();
     let mut conversation = req.header("x-claude-code-session-id").filter(|v| !v.is_empty()).unwrap_or("").to_string();
-    let (mut strict, mut refreshed, mut retries, mut state_reset) = (false, false, 0u32, false);
+    let (mut strict, mut retries, mut state_reset) = (false, 0u32, false);
     loop {
         let built = convert::build(body, model, meta, &creds.profile_arn, &conversation, strict);
         let reader = match open(&creds, &built.payload, retries) {
             Ok(r) => r,
-            Err(Refused::Token) if !refreshed && !creds.api_key => {
-                refreshed = true;
-                match auth.access(key, Some(&creds.token)) {
-                    Ok(c) => creds = c,
-                    Err(e) => return give_up(s, e.failure()),
-                }
-                continue;
-            }
-            Err(Refused::Token) => return give_up(s, Failure { status: 403, message: "Kiro refused the sign-in; run `kiro-cli login` (or check the API key)".into(), retry_after: None }),
+            Err(Refused::Token) => return give_up(s, common::fail(403, "Kiro refused the API key")),
             Err(Refused::Schema) if !strict => {
-                common::log(&format!("{model} via Kiro: a tool schema was refused; retrying with strict schemas"));
                 strict = true;
                 continue;
             }
@@ -364,11 +520,10 @@ pub(crate) fn kiro_messages(s: &mut TcpStream, ctx: &Ctx, req: &Req, body: &Valu
                 (state_reset, conversation) = (true, String::new());
                 continue;
             }
-            Err(Refused::Schema) => return give_up(s, Failure { status: 400, message: "Kiro refused a tool schema (TOOL_SCHEMA_INVALID)".into(), retry_after: None }),
-            Err(Refused::State) => return give_up(s, Failure { status: 400, message: "Kiro refused the conversation state".into(), retry_after: None }),
-            Err(Refused::Transient(f)) if retries < 2 => {
+            Err(Refused::Schema) => return give_up(s, common::fail(400, "Kiro refused a tool schema (TOOL_SCHEMA_INVALID)")),
+            Err(Refused::State) => return give_up(s, common::fail(400, "Kiro refused the conversation state")),
+            Err(Refused::Transient(f)) if retries < 2 && !(f.network && may_fail.takes_failure(&f)) => {
                 retries += 1;
-                common::log(&format!("{model} via Kiro: {} {}; trying again", f.status, f.message));
                 std::thread::sleep(Duration::from_secs(retries as u64 * 2));
                 continue;
             }
@@ -383,7 +538,6 @@ pub(crate) fn kiro_messages(s: &mut TcpStream, ctx: &Ctx, req: &Req, body: &Valu
                 let (prompt, cached, output) = match run.tokens {
                     Some((fresh, read, _, out)) => (fresh + read, read, out),
                     None => {
-                        // Kiro reports how full the context is, not tokens: the prompt is that share of the window.
                         let prompt = run.context_pct.map_or_else(|| ctx.estimate("kiro", body), |p| (p / 100.0 * window as f64).round() as u64);
                         (prompt, 0, (run.out_chars as u64).div_ceil(4))
                     }
@@ -394,13 +548,7 @@ pub(crate) fn kiro_messages(s: &mut TcpStream, ctx: &Ctx, req: &Req, body: &Valu
                     .and_then(|_| tx.send("message_stop", json!({ "type": "message_stop" })));
                 let msg = tx.message();
                 drop(tx);
-                if let Some(c) = run.credits {
-                    common::log(&format!("{model} via Kiro: {c:.4} credits"));
-                }
-                record(tier, crate::providers::KIRO_NAME, model, &msg["usage"], Meta { started, stop: msg["stop_reason"].as_str(), acct: "" });
-                if run.tokens.is_some() || run.context_pct.is_some() {
-                    ctx.learn("kiro", body, prompt);
-                }
+                record(tier, crate::providers::KIRO_NAME, model, &msg["usage"], Meta { started, stop: msg["stop_reason"].as_str(), acct: alias });
                 if sent.is_ok() && !stream {
                     respond(s, 200, &msg, "");
                 }
@@ -411,7 +559,6 @@ pub(crate) fn kiro_messages(s: &mut TcpStream, ctx: &Ctx, req: &Req, body: &Valu
             }
             Err(Stop::Retry(f, _)) if f.status >= 500 && retries < 2 => {
                 retries += 1;
-                common::log(&format!("{model} via Kiro: {}; trying again", f.message));
                 std::thread::sleep(Duration::from_secs(retries as u64 * 2));
             }
             Err(Stop::Retry(f, _)) => return give_up(s, f),

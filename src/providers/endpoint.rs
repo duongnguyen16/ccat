@@ -1,5 +1,6 @@
 //! A custom Anthropic-compatible endpoint: forwarded with its own key (see `proxy::http::forward`); here its model list.
 
+use crate::settings::type_scale as ty;
 use crate::bare_id;
 use crate::providers::openai::{is_free, PRESETS};
 use serde_json::Value;
@@ -24,7 +25,11 @@ pub(crate) fn fetch_models(url: &str, key: &str) -> Result<Vec<String>, String> 
     let body = res.body_mut().read_to_string().map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&body).map_err(|e| format!("response is not JSON: {e}"))?;
     let data = v["data"].as_array().ok_or("response has no `data` array")?;
-    Ok(data.iter().filter_map(|m| m["id"].as_str().map(bare_id)).collect())
+    Ok(data
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(bare_id))
+        .filter(|id| !crate::common::is_disabled_model(id))
+        .collect())
 }
 
 // ---------------------------------------------------------------- settings page
@@ -62,7 +67,7 @@ pub(crate) fn page(ed: &mut crate::settings::providers::ProvidersEditor, ui: &mu
         match &mut ed.rename {
             Some((r, text)) if *r == i => {
                 ui.with_layout(Layout::left_to_right(eframe::egui::Align::Center), |ui| {
-                    let te = ui.add(TextEdit::singleline(text).desired_width(ui.available_width() - 8.0));
+                    let te = ui.add(TextEdit::singleline(text).margin(crate::INPUT_PADDING).desired_width(ui.available_width() - 8.0));
                     if ed.focus {
                         te.request_focus();
                         ed.focus = false;
@@ -101,8 +106,8 @@ pub(crate) fn page(ed: &mut crate::settings::providers::ProvidersEditor, ui: &mu
         g.item(ui, |ui| {
             field(ui, "API key", &mut pr.key, eframe::egui::Id::new(("ccat-key", i)), true, "");
             if let Some(ps) = PRESETS.iter().find(|ps| ps.url == pr.url.trim().trim_end_matches('/')) {
-                let link = eframe::egui::Label::new(eframe::egui::RichText::new("Get API key").size(11.0).color(p.subtle).underline()).sense(eframe::egui::Sense::click());
-                if ui.add(link).on_hover_text(ps.keys).on_hover_cursor(eframe::egui::CursorIcon::PointingHand).clicked() {
+                let link = eframe::egui::Label::new(eframe::egui::RichText::new("Get API key").size(ty::CAPTION).color(p.subtle).underline()).sense(eframe::egui::Sense::click());
+                if ui.add(link).on_hover_text(ps.keys).clicked() {
                     crate::open_browser(ps.keys);
                 }
             }

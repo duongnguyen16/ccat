@@ -67,6 +67,7 @@ What Antigravity (the IDE / `agy` CLI) offers, and where ccat stands on each:
 
 - **Usage tray (Windows).** While any ccat runs, one tray icon shows your quota as a dial: Claude's 5-hour percent above, Antigravity's below, each inside a half ring of its weekly use (one source alone takes the whole dial). Click it for the window: **Usage** lists every Claude limit and Antigravity's Gemini and Claude groups (all Google accounts combined or one at a time), and **Analytics** charts the tokens ccat's proxy has seen per day by model or provider. Its gear button, like the launcher's settings button and the icon's right-click **Settings**, opens the Settings window (`ccat --ccat-settings [page]`, one instance), where tier models and configurations switch live. However many ccat sessions run, there is one icon and one usage window. Claude's numbers come from Claude Code's own login, which ccat reads but never refreshes.
 - **Stays current.** The backend gates newer models on the client version, so ccat reports the live Antigravity release version, and the list of Claude model names comes from [models.dev](https://models.dev), checked at most every six hours.
+- **Requests shaped like the `agy` CLI.** By default ccat uses agy's system prompt and sends each `AGENTS.md` or `GEMINI.md` rule in its own `<RULE[path]>` block. Workspace rules are read from the selected folder and its ancestors up to the Git root, including their `.agents` directories. Global rules come from `~/.gemini` and `~/.gemini/config`. ccat wraps turns in `<USER_REQUEST>` and maps Claude Code's file and shell tools to agy's tool names. Settings → Antigravity → **Legacy** uses the earlier request shape with Claude Code's prompt and tools. Running sessions follow the switch.
 
 ## Providers
 
@@ -88,17 +89,17 @@ Providers are connections: add, rename, turn off and delete them in **Settings**
 
 Use your ChatGPT plan, not an API key, for the GPT models. ccat signs in **by itself**, with OpenAI's official [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source): the **+** under **Settings → Codex** opens your browser, you approve once, and ccat keeps and refreshes its own tokens (in `%APPDATA%\ccat\chatgpt`, never in `config.json`). It does not read or touch Codex CLI's `~/.codex` files, and your Codex login is not affected. If a sign-in is revoked or expires, ccat says so instead of retrying.
 
-One sign-in serves both modes, picked with the **Official / Codex (Legacy)** switch on the same page (followed live by running sessions):
+One sign-in serves both modes. **Main use** (the **Official / Codex (Legacy)** switch on the same page, followed live by running sessions) picks which backend runs your requests; **Usage** always uses Codex (Legacy):
 
 | | Official | Codex (Legacy) |
 | --- | --- | --- |
 | Endpoint | `api.openai.com/v1/responses`, documented by OpenAI for this sign-in | `chatgpt.com/backend-api/codex/responses`, the way Codex CLI sends requests; undocumented, so it may change |
 | Limits | Counts toward the per-app cap you set in ChatGPT settings → Usage | Your plan's own 5-hour and weekly limits |
-| Usage numbers in ccat | None: the usage window says so and links to [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage) | The session (5 h) and weekly bars, as Codex shows them |
+| Usage numbers in ccat | Always read through Codex (Legacy), in either mode (needs the Codex-client sign-in below) | The session (5 h) and weekly bars, as Codex shows them |
 | Tools | Sent inside a namespace (the official route requires it) | Plain function tools, as Codex sends them |
 | Large requests | Sent as they are | zstd-compressed above 256 KiB, as Codex does |
 
-ccat first tries the same sign-in on the Codex backend. If that backend refuses it, the account shows **Codex (Legacy) needs its own sign-in**; the optional **Sign in for Codex (Legacy)** then signs in with Codex's own client. That second sign-in works only in Legacy mode, and OpenAI may sign Codex CLI out on your other devices when it is used, so it is never started unless you click it. Official mode keeps working with the first sign-in either way.
+ccat first tries the same sign-in on the Codex backend. If that backend refuses it, the account shows **Codex (Legacy) needs its own sign-in**; the optional **Sign in for Codex (Legacy)** then signs in with Codex's own client. That second sign-in is also what the usage numbers need in Official mode; it serves requests only in Legacy mode, and OpenAI may sign Codex CLI out on your other devices when it is used, so it is never started unless you click it. Official mode keeps working with the first sign-in either way.
 
 Accounts an older ccat copied from Codex CLI stay in the list as **Codex CLI (legacy import)** but have no token any more; sign in with ChatGPT to replace them. A config with a Codex-client sign-in starts in Legacy mode; a new one, or one with only those leftover imports, in Official.
 
@@ -112,13 +113,13 @@ What Codex (the CLI / app) offers on a ChatGPT plan, and where ccat stands on ea
 | ---------------------------------- | :------------------: | :------------------: | --------------------------------------------------------------------------------------- |
 | GPT models on your ChatGPT plan    |          ✅          |          ✅          | The list your account gets, display names included                                      |
 | Reasoning effort                   | ✅ low … max, ultra  |   ✅ low … max       | Claude Code's `/effort` maps 1:1; no effort = the model's Codex default. *Ultra* (Codex's own task delegation) isn't sent |
-| Fast mode (priority tier)          |          ✅          |          ➖          | Off on purpose: ccat never asks for the priority tier                                   |
+| Fast mode (priority tier)          |          ✅          |          ✅          | Opt-in under **Settings → Codex → Fast mode** (`service_tier: "priority"`, followed live) |
 | Web search                         |          ✅          |          ✅          | Claude Code's `WebSearch` runs as the Responses `web_search` tool, with citations         |
 | Image input                        |          ✅          |          ✅          | Screenshots and pasted images reach the model                                           |
 | Image generation                   |          ✅          |          ❌          | Not bridged yet                                                                          |
 | Reasoning carried across turns     |          ✅          |          ✅          | Encrypted reasoning is replayed; it never leaks to Anthropic routes                      |
 | Prompt caching                     |          ✅          |          ✅          | Keyed on the Claude Code session                                                         |
-| Usage limits (5 h / weekly)        |          ✅          |   ✅ Legacy only     | Usage window and tray dial in Codex (Legacy) mode; Official has no numbers                                                            |
+| Usage limits (5 h / weekly)        |          ✅          |   ✅                 | Usage window and tray dial, in either mode (read through Codex (Legacy))                                                            |
 | Fallback when ChatGPT is limited   |          ❌          |          ✅          | Fallbacks to Claude, Antigravity or any endpoint per tier                               |
 | Agent harness                      |     Codex agent      |    ✅ Claude Code    | Skills, hooks, plugins, subagents, MCP, plan mode                                        |
 | `AGENTS.md`, sandbox, approvals    |          ✅          |          ➖          | Claude Code's `CLAUDE.md`, permission modes and *Bypass permissions*                     |

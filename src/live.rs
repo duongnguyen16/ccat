@@ -49,6 +49,16 @@ pub fn write(s: &Session) {
     }
 }
 
+/// Touched by the usage window's retry button; every session watches it and wakes its held requests.
+pub fn retry_path() -> PathBuf {
+    dir().join("retry")
+}
+
+pub fn ask_retry() {
+    let _ = fs::create_dir_all(dir());
+    let _ = fs::write(retry_path(), crate::now().to_string());
+}
+
 /// A held OS file lock identifies a running CLI, including plain Claude sessions without a proxy.
 /// Process exit releases the lock, even when a terminal is killed.
 pub fn session() -> std::io::Result<fs::File> {

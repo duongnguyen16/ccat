@@ -55,6 +55,10 @@ impl Ctx {
         let r = self.ratio.lock().unwrap().get(fam).copied().unwrap_or(DEFAULT_RATIO);
         (bytes as f64 * r).round() as u64 + images * IMAGE_TOKENS
     }
+
+    pub(crate) fn has_ratio(&self, fam: &str) -> bool {
+        self.ratio.lock().unwrap().contains_key(fam)
+    }
 }
 
 /// Signatures handed to Claude Code are tagged with the model family that made them, so a resumed session
@@ -159,6 +163,11 @@ pub(crate) struct Tx<'a> {
     pub(crate) wrap: bool,
     /// What an `unsupported_capability` failure named (`error.param`): the caller may retry without it.
     pub(crate) param: String,
+    /// Upstream error code (`usage_limit_reached`, `subscription_sharing_usage_limit_exceeded`, `context_length_exceeded`, …).
+    pub(crate) error_code: String,
+    // ---- Antigravity in agy's shape only
+    /// Some(Claude Code's shell tool): calls come back under agy's tool names and are mapped back (see `agy`).
+    pub(crate) agy_shell: Option<String>,
 }
 
 impl<'a> Tx<'a> {
@@ -186,6 +195,8 @@ impl<'a> Tx<'a> {
             max_tokens: false,
             wrap: false,
             param: String::new(),
+            error_code: String::new(),
+            agy_shell: None,
         }
     }
 
@@ -200,7 +211,8 @@ impl<'a> Tx<'a> {
 
     pub(crate) fn send(&mut self, name: &str, data: Value) -> Result<(), Stop> {
         let Some(s) = self.out.as_deref_mut() else { return Ok(()) };
-        write!(s, "event: {name}\ndata: {data}\n\n").and_then(|_| s.flush()).map_err(|_| Stop::Gone)
+        let frame = format!("event: {name}\ndata: {data}\n\n");
+        s.write_all(frame.as_bytes()).and_then(|_| s.flush()).map_err(|_| Stop::Gone)
     }
 
     pub(crate) fn begin(&mut self) -> Result<(), Stop> {
@@ -249,8 +261,11 @@ impl<'a> Tx<'a> {
     pub(crate) fn delta(&mut self, kind: &'static str, text: &str) -> Result<(), Stop> {
         self.open_block(kind)?;
         let index = self.blocks.len() - 1;
-        let block = &mut self.blocks[index][kind];
-        *block = json!(format!("{}{text}", block.as_str().unwrap_or("")));
+        if let Some(Value::String(s)) = self.blocks[index].get_mut(kind) {
+            s.push_str(text);
+        } else {
+            self.blocks[index][kind] = json!(text);
+        }
         let delta = if kind == "text" { json!({ "type": "text_delta", "text": text }) } else { json!({ "type": "thinking_delta", "thinking": text }) };
         self.send("content_block_delta", json!({ "type": "content_block_delta", "index": index, "delta": delta }))
     }
@@ -310,7 +325,7 @@ impl<'a> Tx<'a> {
         for line in reader.lines() {
             let line = match line {
                 Ok(l) => l,
-                Err(e) => return Err(self.fail(Failure { status: 502, message: format!("{provider} stream broke: {e}"), retry_after: None }, Some(0))),
+                Err(e) => return Err(self.fail(crate::common::network_fail(format!("{provider} stream broke: {e}")), Some(0))),
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -337,7 +352,7 @@ impl<'a> Tx<'a> {
             }
             if let Some(err) = v.get("error").filter(|e| e.is_object()) {
                 let msg = err["message"].as_str().unwrap_or("Upstream chat stream error");
-                return Err(self.fail(Failure { status: 500, message: format!("{provider}: {msg}"), retry_after: None }, None));
+                return Err(self.fail(crate::common::fail(500, format!("{provider}: {msg}")), None));
             }
             if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                 let prompt = u["prompt_tokens"].as_u64().unwrap_or(0);
@@ -450,6 +465,7 @@ impl<'a> Tx<'a> {
             let kind = match f.status {
                 429 => "rate_limit_error",
                 400..=499 => error_kind(f.status),
+                _ if f.model_stop => "api_error",
                 _ => "overloaded_error",
             };
             let _ = self.send("error", json!({ "type": "error", "error": { "type": kind, "message": f.message } }));

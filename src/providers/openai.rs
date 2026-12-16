@@ -54,7 +54,11 @@ pub(crate) fn fetch_models(url: &str, key: &str) -> Result<Vec<String>, String> 
     let v: Value = serde_json::from_str(&body).map_err(|e| format!("response is not JSON: {e}"))?;
     let data = v["data"].as_array().ok_or("response has no `data` array")?;
     // Ids as given: OpenRouter's `anthropic/…` is a real id here, not a prefix to strip.
-    let mut ids: Vec<String> = data.iter().filter_map(|m| m["id"].as_str().map(|s| s.trim().to_string())).collect();
+    let mut ids: Vec<String> = data
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(|s| s.trim().to_string()))
+        .filter(|id| !crate::common::is_disabled_model(id))
+        .collect();
     ids.sort();
     ids.dedup();
     Ok(ids)
@@ -172,13 +176,13 @@ fn open(url: &str, key: &str, payload: &Value, headers: Vec<(&str, String)>) -> 
     for (k, v) in headers {
         req = req.header(k, v);
     }
-    let res = req.send(payload.to_string()).map_err(|e| Failure { status: 502, message: format!("{url}: {e}"), retry_after: None })?;
+    let res = req.send(payload.to_string()).map_err(|e| crate::common::transport_fail(format!("{url}: {e}"), &e))?;
     let status = res.status().as_u16();
     if status == 200 {
         return Ok(Box::new(BufReader::new(res.into_body().into_reader())));
     }
     let retry_after = res.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse().ok());
-    Err(Failure { status, message: format!("Upstream returned HTTP {status}."), retry_after })
+    Err(Failure { status, message: format!("Upstream returned HTTP {status}."), retry_after, network: false, model_stop: false })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -202,7 +206,7 @@ pub(crate) fn messages(s: &mut TcpStream, ctx: &Ctx, request: &crate::proxy::htt
         Ok(r) => r,
         Err(f) => {
             common::log(&format!("{model} via {name}: {} {}", f.status, f.message));
-            if may_fail.takes(f.status) {
+            if may_fail.takes_failure(&f) {
                 return Err(f);
             }
             respond_error(s, &f);
@@ -225,7 +229,7 @@ pub(crate) fn messages(s: &mut TcpStream, ctx: &Ctx, request: &crate::proxy::htt
             }
             Ok(())
         }
-        Err(Stop::Retry(f, _)) if may_fail.takes(f.status) => Err(f),
+        Err(Stop::Retry(f, _)) if may_fail.takes_failure(&f) => Err(f),
         Err(Stop::Retry(f, _)) => {
             respond_error(s, &f);
             Ok(())

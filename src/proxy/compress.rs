@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 
 /// Tools whose output is a terminal's; every other result (file contents, search hits) is left alone.
-const COMMAND_TOOLS: [&str; 3] = ["Bash", "PowerShell", "BashOutput"];
+const COMMAND_TOOLS: [&str; 5] = ["Bash", "PowerShell", "BashOutput", "run_command", "TaskOutput"];
 
 /// Cleans the text of every command-tool result in `body["messages"]`; the bytes saved. A result is a command's when
 /// its `tool_use_id` names a `tool_use` of `COMMAND_TOOLS`; an unknown or unresolvable id stays as it is.

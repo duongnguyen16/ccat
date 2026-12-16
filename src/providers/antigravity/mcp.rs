@@ -14,6 +14,7 @@ use std::{
 
 pub const IMAGE_MODEL: &str = "gemini-3.1-flash-image";
 const RATIOS: [&str; 10] = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"];
+const SIZES: [&str; 3] = ["1K", "2K", "4K"];
 
 /// One JSON-RPC message → its reply, or `None` for a notification (answered with a bare 202).
 pub fn handle(pool: &Pool, folder: &Path, msg: &Value) -> Option<Value> {
@@ -44,15 +45,17 @@ fn image_tool() -> Value {
     json!({
         "name": "generate_image",
         "description": "Generate a new image, or edit/combine existing images, with Google's Gemini image model (via Antigravity), \
-and save it as a file. Write a detailed prompt (subject, style, composition, colours, any text to render). \
+and save it directly inside the workspace codebase so it can be imported and used as a local media asset. \
+Write a detailed prompt (subject, style, composition, colours, any text to render). \
 To edit, pass the source image files in `images` and describe the change.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "prompt": { "type": "string", "description": "What to draw, or how to change the input images." },
-                "path": { "type": "string", "description": "Where to save, relative to the project folder. Default: generated/image-<random>.png. The extension follows the format the model returns." },
+                "path": { "type": "string", "description": "Where to save, relative to the project folder (e.g. public/hero.png or src/assets/logo.png). Default: generated/image-<random>.png. The extension follows the format the model returns." },
                 "images": { "type": "array", "items": { "type": "string" }, "description": "Existing image files to edit or use as references." },
                 "aspect_ratio": { "type": "string", "enum": RATIOS, "description": "Output aspect ratio (default: the model's choice, usually 1:1)." },
+                "size": { "type": "string", "enum": SIZES, "description": "Output resolution tier: 1K (default, fast), 2K (high-res), or 4K (ultra-res)." },
             },
             "required": ["prompt"],
         },
@@ -77,6 +80,12 @@ fn mime_of(path: &Path) -> &'static str {
     }
 }
 
+struct ImgErr {
+    message: String,
+    block: Option<(u64, bool)>,
+    retryable: bool,
+}
+
 fn generate_image(pool: &Pool, folder: &Path, args: &Value) -> Result<Vec<Value>, String> {
     let prompt = args["prompt"].as_str().filter(|p| !p.trim().is_empty()).ok_or("`prompt` is required.")?;
     let mut parts = vec![json!({ "text": prompt })];
@@ -86,22 +95,60 @@ fn generate_image(pool: &Pool, folder: &Path, args: &Value) -> Result<Vec<Value>
         parts.push(json!({ "inlineData": { "mimeType": mime_of(&path), "data": B64.encode(bytes) } }));
     }
     let mut gen = json!({ "responseModalities": ["TEXT", "IMAGE"] });
+    let mut img_cfg = serde_json::Map::new();
     if let Some(r) = args["aspect_ratio"].as_str().filter(|r| RATIOS.contains(r)) {
-        gen["imageConfig"] = json!({ "aspectRatio": r });
+        img_cfg.insert("aspectRatio".into(), json!(r));
     }
-    let body = json!({
+    if let Some(sz) = args["size"].as_str().map(str::to_ascii_uppercase).filter(|s| SIZES.contains(&s.as_str())) {
+        img_cfg.insert("imageSize".into(), json!(sz));
+    }
+    if !img_cfg.is_empty() {
+        gen["imageConfig"] = Value::Object(img_cfg);
+    }
+    let mut body = json!({
+        "project": "",
+        "requestId": format!("agent/{}", common::uuid()),
+        "request": { "contents": [{ "role": "user", "parts": parts }], "generationConfig": gen },
         "model": IMAGE_MODEL,
         "userAgent": "antigravity",
         "requestType": "agent",
-        "requestId": format!("agent/{}", common::uuid()),
-        "request": { "contents": [{ "role": "user", "parts": parts }], "generationConfig": gen },
     });
-    let (_, reader) = pool.stream(IMAGE_MODEL, &body, false).map_err(|f| f.message)?;
-    let (text, image) = read_image(reader)?;
-    let (mime, data) = image.ok_or_else(|| match text.is_empty() {
-        true => "The model returned no image.".to_string(),
-        false => format!("The model returned no image: {text}"),
-    })?;
+    let mut last_err = String::new();
+    let mut outcome = None;
+    for _ in 0..3 {
+        let (acct_idx, reader) = match pool.stream_mcp_mut(IMAGE_MODEL, &mut body, false) {
+            Ok(x) => x,
+            Err(f) => return Err(f.message),
+        };
+        match read_image(reader) {
+            Ok((text, Some((mime, data)))) => {
+                outcome = Some((text, mime, data));
+                break;
+            }
+            Ok((text, None)) => {
+                let msg = if text.is_empty() {
+                    "The model returned no image.".to_string()
+                } else {
+                    format!("The model returned no image: {text}")
+                };
+                pool.note_error(acct_idx, &msg);
+                last_err = msg;
+            }
+            Err(e) => {
+                if let Some((secs, has_delay)) = e.block {
+                    pool.block(acct_idx, "gemini", secs, has_delay);
+                } else if e.retryable {
+                    pool.note_error(acct_idx, &e.message);
+                }
+                let retryable = e.retryable;
+                last_err = e.message;
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+    let (text, mime, data) = outcome.ok_or(last_err)?;
     let bytes = B64.decode(&data).map_err(|e| format!("The model returned a broken image: {e}"))?;
     let ext = match mime.as_str() {
         "image/jpeg" => "jpg",
@@ -117,7 +164,17 @@ fn generate_image(pool: &Pool, folder: &Path, args: &Value) -> Result<Vec<Value>
     }
     fs::write(&path, &bytes).map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
     common::log(&format!("generate_image → {} ({} bytes)", path.display(), bytes.len()));
-    let mut note = format!("Saved {} ({} KB, {mime}).", path.display(), bytes.len().div_ceil(1024));
+    let rel = path.strip_prefix(folder).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+    let requested_differs = args["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .is_some_and(|req_p| resolve(folder, req_p) != path);
+    let mut note = if requested_differs {
+        format!("Saved {rel} (converted extension to match {mime}, {} KB). Full path: {}", bytes.len().div_ceil(1024), path.display())
+    } else {
+        format!("Saved {rel} ({} KB, {mime}). Full path: {}", bytes.len().div_ceil(1024), path.display())
+    };
     if !text.is_empty() {
         note.push_str(&format!("\nModel note: {text}"));
     }
@@ -126,14 +183,27 @@ fn generate_image(pool: &Pool, folder: &Path, args: &Value) -> Result<Vec<Value>
 
 /// The model's final (non-thought) image and any text, from a `streamGenerateContent` SSE stream.
 /// Google sends each event's JSON on a single `data:` line.
-fn read_image(reader: Box<dyn BufRead + Send>) -> Result<(String, Option<(String, String)>), String> {
+fn read_image(reader: Box<dyn BufRead + Send>) -> Result<(String, Option<(String, String)>), ImgErr> {
     let (mut text, mut image) = (String::new(), None);
     for line in reader.lines() {
-        let line = line.map_err(|e| format!("Antigravity stream broke: {e}"))?;
+        let line = line.map_err(|e| ImgErr {
+            message: format!("Antigravity stream broke: {e}"),
+            block: None,
+            retryable: true,
+        })?;
         let Some(d) = line.strip_prefix("data:") else { continue };
         let v: Value = serde_json::from_str(d.trim()).unwrap_or_default();
         if let Some(e) = v.get("error").filter(|e| e.is_object()) {
-            return Err(format!("Antigravity: {}", e["message"].as_str().unwrap_or("stream error")));
+            let code = e["code"].as_u64().unwrap_or(500) as u16;
+            let quota = code == 429 || e["status"] == "RESOURCE_EXHAUSTED";
+            let message = format!("Antigravity: {}", e["message"].as_str().unwrap_or("stream error"));
+            let retry_after = quota.then(|| super::retry_secs_in(e)).flatten();
+            let block = quota.then(|| (retry_after.unwrap_or(60), retry_after.is_some()));
+            return Err(ImgErr {
+                message,
+                block,
+                retryable: quota || code >= 500,
+            });
         }
         let r = v.get("response").unwrap_or(&v);
         // Thinking image models stream draft images as thoughts; only the final answer counts.

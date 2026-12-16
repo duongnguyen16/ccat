@@ -302,6 +302,7 @@ impl Drop for BrowserProcess {
 // ---------------------------------------------------------------- CDP WebSocket Communication
 
 /// Resolves the WebSocket debugger URL from the DevTools HTTP endpoint `http://127.0.0.1:{port}/json/version`.
+#[allow(dead_code)]
 pub fn get_debugger_ws_url(port: u16, timeout: Duration) -> Result<String, String> {
     let ep = format!("http://127.0.0.1:{port}/json/version");
     let agent: ureq::Agent = ureq::Agent::config_builder()

@@ -55,20 +55,28 @@ pub(crate) struct Provider {
     /// Served through the local proxy from `accounts` instead of `url` + `key`.
     pub(crate) antigravity: bool,
     pub(crate) accounts: Vec<antigravity::Account>,
+    /// Antigravity request shape: `true` = Legacy (the IDE-era shape: Claude Code's prompt and tools as they are),
+    /// `false` (default) = the agy CLI's own shape (see `antigravity::agy`).
+    pub(crate) ag_legacy: bool,
     /// Served through the local proxy from the ChatGPT plan (`chatgpt_accounts`; their tokens live in files, see `chatgpt`).
     pub(crate) chatgpt: bool,
     pub(crate) chatgpt_accounts: Vec<chatgpt::ChatgptAccount>,
-    /// ChatGPT mode: `Some(true)` = Codex (Legacy) (`chatgpt.com/backend-api/codex`), `Some(false)` = Official
-    /// (`api.openai.com`). `None` (a config from before the modes) is decided by `gpt_legacy`.
+    /// Legacy global ChatGPT mode (`Some(true)` = Codex, `Some(false)` = Official): read from older configs only so
+    /// `chatgpt::migrate_provider` can copy it onto each account's own `route`.
+    #[serde(default, skip_serializing)]
     pub(crate) chatgpt_legacy: Option<bool>,
+    /// Legacy global ChatGPT Fast mode: read from older configs only so `chatgpt::migrate_provider` copies it onto each account.
+    #[serde(default, skip_serializing)]
+    pub(crate) chatgpt_fast: bool,
     /// What the last model fetch learned of each ChatGPT model; `models` holds just the slugs.
     pub(crate) chatgpt_models: Vec<chatgpt::ChatgptModel>,
     /// Served through the local proxy from local Ollama instance (`/api/chat`).
     pub(crate) ollama: bool,
     /// Served through the local Argon / Gemini Web bridge (`/claude/v1`).
     pub(crate) gemini_web: bool,
-    /// Served through the local proxy on the Kiro plan (Kiro CLI's login, or a Kiro API key in `key`).
+    /// Served through the local proxy on Kiro accounts (direct Google/GitHub/Builder ID sign-in, imported tokens, or API keys).
     pub(crate) kiro: bool,
+    pub(crate) kiro_accounts: Vec<kiro::KiroAccount>,
     /// What the last model fetch learned of each Kiro model; `models` holds just the ids.
     pub(crate) kiro_models: Vec<kiro::KiroModel>,
     /// An endpoint that speaks OpenAI Chat Completions (`url` is its versioned base) instead of Anthropic Messages.
@@ -88,13 +96,6 @@ pub(crate) struct Provider {
 }
 
 impl Provider {
-    /// Whether ChatGPT runs in Codex (Legacy) mode. Unset: Legacy only when an account that can run there exists (a
-    /// Codex-client sign-in); a Codex CLI import left by an older ccat has no token, so it does not count, and a new
-    /// config is Official.
-    pub(crate) fn gpt_legacy(&self) -> bool {
-        self.chatgpt_legacy.unwrap_or_else(|| self.chatgpt_accounts.iter().any(|a| a.own_codex()))
-    }
-
     pub(crate) fn is_opencode(&self) -> bool {
         self.opencode
     }

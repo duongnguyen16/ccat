@@ -46,6 +46,7 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 pub const UPLOAD_AUTH: &str = "Basic c2F2ZXM6cyNMdGhlNmxzd2F2b0RsN3J1d1U=";
 
 pub const CANVAS_MODEL_SUFFIX: &str = "-canvas";
+#[allow(dead_code)]
 pub const MUSIC_MODEL_SUFFIX: &str = "-music";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -143,6 +144,7 @@ pub struct Session {
     pub(crate) agent: ureq::Agent,
 }
 
+#[allow(dead_code)]
 impl Session {
     pub fn agent(&self) -> &ureq::Agent {
         &self.agent
@@ -173,7 +175,7 @@ impl Session {
             Some(bytes) => self.agent.run(builder.body(bytes).map_err(|_| fail(400, "Invalid Google request headers"))?),
             None => self.agent.run(builder.body(()).map_err(|_| fail(400, "Invalid Google request headers"))?),
         };
-        result.map_err(|_| fail(502, "Google Web network request failed"))
+        result.map_err(|e| crate::common::transport_fail("Google Web network request failed", &e))
     }
 
     pub fn post_form(&self, url: &str, form_fields: &[(&str, &str)], extra_headers: &[(&str, &str)]) -> Result<String, Failure> {
@@ -197,7 +199,7 @@ impl Session {
             return Err(fail(status, format!("Google Web form request returned status {status}")));
         }
         resp.body_mut().with_config().limit(MAX_REPLY_BYTES as u64).read_to_string()
-            .map_err(|e| fail(502, format!("read Google Web form response: {}", sanitize_error(&e))))
+            .map_err(|e| crate::common::transport_fail(format!("read Google Web form response: {}", sanitize_error(&e)), &e))
     }
 
     pub fn execute_batch(&self, rpc_id: &str, req_payload: &str) -> Result<String, Failure> {
@@ -250,7 +252,7 @@ impl Session {
             let result = match body {
                 Some(body) => self.agent.run(request.body(body).map_err(|_| malformed())?),
                 None => self.agent.run(request.body(()).map_err(|_| malformed())?),
-            }.map_err(|_| fail(502, "Google upload transport failed"))?;
+            }.map_err(|e| crate::common::transport_fail("Google upload transport failed", &e))?;
             let status = result.status().as_u16();
             if !(200..300).contains(&status) { return Err(fail(status, "Google upload stage failed")); }
             Ok(result)
@@ -273,7 +275,7 @@ impl Session {
             .with_config()
             .limit(MAX_UPLOAD_RESPONSE_SIZE)
             .read_to_string()
-            .map_err(|e| fail(502, format!("read upload response: {}", sanitize_error(&e))))?;
+            .map_err(|e| crate::common::transport_fail(format!("read upload response: {}", sanitize_error(&e)), &e))?;
 
         let id = id.trim().to_string();
         if id.is_empty() {
@@ -366,6 +368,7 @@ fn sanitize_error(_err: &impl std::fmt::Display) -> &'static str {
     "network or response transport failure"
 }
 
+#[allow(dead_code)]
 pub fn build_model_headers(model: &Model, request_id: &str, generation_id: &str) -> Result<ureq::http::HeaderMap, Failure> {
     model_headers(model, request_id, generation_id, false)
 }
@@ -794,7 +797,7 @@ fn initialize_with_agent(cookie: &str, auth_user: &str, agent: ureq::Agent) -> R
         let status = response.status().as_u16();
         if !(200..300).contains(&status) { return Err(fail(status, "Gemini Web session initialization failed")); }
         let html = response.body_mut().with_config().limit(MAX_MODEL_BYTES as u64).read_to_string()
-            .map_err(|_| fail(502, "Cannot read Google session initialization"))?;
+            .map_err(|e| crate::common::transport_fail("Cannot read Google session initialization", &e))?;
         Ok((html, cookies))
     };
     let initial = read_init(&clean_c);
@@ -849,7 +852,7 @@ fn initialize_with_agent(cookie: &str, auth_user: &str, agent: ureq::Agent) -> R
         .header(MODEL_HEADER, &model_batch_json)
         .header(HEADER_AUX_1, "[0]")
         .send(form_body.into_bytes())
-        .map_err(|e| fail(502, format!("model discovery RPC failed: {}", sanitize_error(&e))))?;
+        .map_err(|e| crate::common::transport_fail(format!("model discovery RPC failed: {}", sanitize_error(&e)), &e))?;
 
     let rpc_status = rpc_resp.status().as_u16();
     if rpc_status < 200 || rpc_status >= 300 {
@@ -861,7 +864,7 @@ fn initialize_with_agent(cookie: &str, auth_user: &str, agent: ureq::Agent) -> R
         .with_config()
         .limit(MAX_MODEL_BYTES as u64)
         .read_to_string()
-        .map_err(|e| fail(502, format!("read model discovery: {}", sanitize_error(&e))))?;
+        .map_err(|e| crate::common::transport_fail(format!("read model discovery: {}", sanitize_error(&e)), &e))?;
 
     clean_c = merge_response_cookies(&clean_c, rpc_resp.headers())?;
     let models = parse_models(&rpc_body)?;
@@ -908,7 +911,7 @@ fn google_get(agent: &ureq::Agent, cookie: &str, url: &str) -> Result<(ureq::htt
         let response = agent.get(&url).header("Cookie", &cookie).header("User-Agent", USER_AGENT)
             .header("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
             .header("Accept-Language", "en-US,en;q=0.9").header("Referer", "https://gemini.google.com/")
-            .header("X-Same-Domain", "1").call().map_err(|_| fail(502, "Cannot reach Google Web"))?;
+            .header("X-Same-Domain", "1").call().map_err(|e| crate::common::transport_fail("Cannot reach Google Web", &e))?;
         cookie = merge_response_cookies(&cookie, response.headers())?;
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) { return Ok((response, cookie)); }
         let location = response.headers().get("location").and_then(|v| v.to_str().ok())
@@ -927,7 +930,7 @@ fn rotate_cookie(agent: &ureq::Agent, cookie: &str) -> Result<String, Failure> {
     let request = ureq::http::Request::post(ENDPOINT_ROTATE_COOKIES).header("Cookie", auth).header("User-Agent", USER_AGENT)
         .header("Content-Type", "application/json").body(r#"[000,"-0000000000000000000"]"#).map_err(|_| malformed())?;
     let request = agent.configure_request(request).timeout_global(Some(Duration::from_secs(5))).build();
-    let response = agent.run(request).map_err(|_| fail(502, "Google cookie refresh could not connect"))?;
+    let response = agent.run(request).map_err(|e| crate::common::transport_fail("Google cookie refresh could not connect", &e))?;
     if response.status().as_u16() != 200 { return Err(fail(401, "Google session refresh requires sign-in")); }
     merge_response_cookies(cookie, response.headers())
 }
@@ -1003,7 +1006,7 @@ pub fn generate(
 
     let mut resp = req_builder
         .send(form_body.into_bytes())
-        .map_err(|e| fail(502, format!("generate request failed: {}", sanitize_error(&e))))?;
+        .map_err(|e| crate::common::transport_fail(format!("generate request failed: {}", sanitize_error(&e)), &e))?;
 
     let status = resp.status().as_u16();
     if status < 200 || status >= 300 {
@@ -1015,7 +1018,7 @@ pub fn generate(
         .with_config()
         .limit(MAX_REPLY_BYTES as u64)
         .read_to_string()
-        .map_err(|e| fail(502, format!("read generate response: {}", sanitize_error(&e))))?;
+        .map_err(|e| crate::common::transport_fail(format!("read generate response: {}", sanitize_error(&e)), &e))?;
 
     session.absorb_response_cookies(resp.headers())?;
     let mut reply = parse_response(&body)?;
@@ -1055,7 +1058,9 @@ const MAX_MODEL_BYTES: usize = 8 << 20;
 const MAX_REPLY_BYTES: usize = 32 << 20;
 const STATUS_RPC: &str = "otAQ7b";
 pub const MODEL_HEADER: &str = "x-goog-ext-525001261-jspb";
+#[allow(dead_code)]
 pub const BATCH_PATH: &str = "/_/BardChatUi/data/batchexecute";
+#[allow(dead_code)]
 pub const GENERATE_PATH: &str = "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate";
 
 fn malformed() -> Failure {

@@ -10,11 +10,9 @@ pub(crate) mod pool;
 pub mod store;
 pub(crate) mod wire;
 
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
+#[allow(dead_code)]
 pub const DEFAULT_PORT: u16 = 4982;
 pub const DEFAULT_URL: &str = "http://127.0.0.1:4982";
 
@@ -33,6 +31,7 @@ pub fn dir() -> PathBuf {
     crate::config_path().with_file_name("gemini_web")
 }
 
+#[allow(dead_code)]
 pub fn bin_dir() -> PathBuf {
     dir().join("bin")
 }
@@ -45,6 +44,7 @@ pub fn profiles_dir() -> PathBuf {
     dir().join("profiles")
 }
 
+#[allow(dead_code)]
 pub fn accounts_file() -> PathBuf {
     accounts_dir().join("accounts.json")
 }
@@ -189,15 +189,18 @@ pub fn list_accounts() -> Vec<GeminiAccount> {
     store::list().unwrap_or_default()
 }
 
+#[allow(dead_code)]
 /// Reads and decrypts the cookie string for an account.
 pub fn get_account_cookie(id: &str) -> Result<String, String> {
     store::cookie(id)
 }
 
+#[allow(dead_code)]
 pub fn save_accounts(accounts: &[GeminiAccount]) -> Result<(), String> {
     store::save(accounts)
 }
 
+#[allow(dead_code)]
 pub fn delete_account(id: &str) -> Result<(), String> {
     store::delete_account(id)
 }
@@ -223,18 +226,22 @@ pub fn launch_native_login(account_name: &str) {
                 extra: Default::default(),
             });
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let _ = browser::login(&account, false, &cancel);
+        let result = browser::login(&account, false, &cancel);
+        crate::settings::providers::report_sign_in("Gemini Web", &result);
     });
 }
 
+#[allow(dead_code)]
 pub fn claude_base(_url: &str) -> String {
     "".to_string()
 }
 
+#[allow(dead_code)]
 pub fn extract_port(_url: &str) -> Option<u16> {
     None
 }
 
+#[allow(dead_code)]
 pub fn ensure_bridge(_port: u16) -> Result<(), String> {
     Ok(())
 }
@@ -270,6 +277,18 @@ pub fn fetch_usage_bars(_cfg: &crate::Config) -> (Vec<crate::usage::Bar>, String
 
 // ---------------------------------------------------------------- Settings Page
 
+fn gemini_login_menu(ui: &mut eframe::egui::Ui, label: &str) -> bool {
+    use crate::settings::providers::{browser_menu, LoginAction};
+    match browser_menu(ui, label, "Gemini sign-in uses a ccat-managed browser profile.", "Open sign-in profile") {
+        Some(LoginAction::OpenBrowser) => true,
+        Some(LoginAction::CopyLink) => {
+            ui.ctx().copy_text("https://gemini.google.com/app".into());
+            false
+        }
+        None => false,
+    }
+}
+
 pub(crate) fn page(
     _ed: &mut crate::settings::providers::ProvidersEditor,
     ui: &mut eframe::egui::Ui,
@@ -280,7 +299,7 @@ pub(crate) fn page(
         group,
         providers::{count, head, name, note, row},
     };
-    use eframe::egui::{self, Color32, RichText, TextEdit};
+    use eframe::egui::{Color32, RichText, TextEdit};
     let p = crate::pal(ui);
     let Some(idx) = cfg.providers.iter().position(|p| p.gemini_web) else { return };
     let pr = &mut cfg.providers[idx];
@@ -305,7 +324,7 @@ pub(crate) fn page(
     group(ui, |ui, g| {
         feed.analytics(ui, g, &title);
         g.item(ui, |ui| {
-            feed.limits(ui, 4, "Google Gemini", &feed.usage.gemini_web.bars, feed.usage.gemini_web.fetched, &feed.usage.gemini_web.error);
+            feed.limits(ui, 4, "Google Gemini", &feed.usage.gemini_web.bars, feed.usage.gemini_web.fetched, &feed.usage.gemini_web.error, false);
         });
     });
 
@@ -348,7 +367,7 @@ pub(crate) fn page(
                             let _ = store::save_settings_in(&root, &settings);
                         }
 
-                        if ui.button("Re-login").on_hover_text("Open Chrome/Edge to refresh session").clicked() {
+                        if gemini_login_menu(ui, "Re-login") {
                             relogin_name = Some(a.name.clone());
                         }
 
@@ -380,13 +399,11 @@ pub(crate) fn page(
             let mut name_buf: String = ui.data_mut(|d| d.get_temp(state_id).unwrap_or_default());
 
             ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut name_buf).hint_text("Account name (e.g. Personal)"));
-                if ui.button("Sign in with Google").on_hover_text("Opens Chrome/Edge to sign in natively").clicked() {
-                    let trimmed = name_buf.trim();
-                    if !trimmed.is_empty() {
-                        launch_native_login(trimmed);
-                        name_buf.clear();
-                    }
+                ui.add(TextEdit::singleline(&mut name_buf).margin(crate::INPUT_PADDING).hint_text("Account name (e.g. Personal)"));
+                let trimmed = name_buf.trim();
+                if ui.add_enabled_ui(!trimmed.is_empty(), |ui| gemini_login_menu(ui, "Sign in with Google")).inner {
+                    launch_native_login(trimmed);
+                    name_buf.clear();
                 }
             });
             ui.data_mut(|d| d.insert_temp(state_id, name_buf));

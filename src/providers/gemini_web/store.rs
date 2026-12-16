@@ -94,6 +94,7 @@ pub struct HistoryEntry {
     pub latency_ms: f64,
 }
 
+#[allow(dead_code)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ExportData {
     pub accounts: Vec<Account>,
@@ -269,6 +270,7 @@ pub fn history_file_in(root: &Path) -> PathBuf {
     root.join("logs").join("history.json")
 }
 
+#[allow(dead_code)]
 pub fn profiles_dir_in(root: &Path) -> PathBuf {
     root.join("profiles")
 }
@@ -395,6 +397,7 @@ pub fn cookie_in(root: &Path, id: &str) -> Result<String, String> {
 }
 
 /// Encrypts and writes DPAPI cookie for an account under store lock.
+#[allow(dead_code)]
 pub fn save_cookie_in(root: &Path, id: &str, value: &str) -> Result<(), String> {
     validate_id(id)?;
     let lock_path = lock_file_in(root);
@@ -439,6 +442,7 @@ pub fn commit_login_in(
 /// Atomically updates an account's cookie using Compare-And-Swap (CAS).
 /// Under lock: checks account still exists, verifies current cookie matches `expected`.
 /// Returns Ok(true) if updated, Ok(false) if account missing or cookie changed (never overwrites newer re-login).
+#[allow(dead_code)]
 pub fn save_cookie_if_current_in(
     root: &Path,
     id: &str,
@@ -536,6 +540,7 @@ pub fn record_history_in(root: &Path, entry: &HistoryEntry) -> Result<(), String
     write_atomic_secure(&file, text.as_bytes())
 }
 
+#[allow(dead_code)]
 pub fn recent_history_in(root: &Path, limit: usize) -> Result<Vec<HistoryEntry>, String> {
     let file = history_file_in(root);
     if !file.is_file() {
@@ -552,6 +557,7 @@ pub fn recent_history_in(root: &Path, limit: usize) -> Result<Vec<HistoryEntry>,
 }
 
 /// Checks if an older argon_runtime.sqlite3 file exists and preserves it untouched.
+#[allow(dead_code)]
 pub fn check_legacy_runtime_sqlite(root: &Path) -> Option<String> {
     let sqlite_path = root.join("logs").join("argon_runtime.sqlite3");
     if sqlite_path.is_file() {
@@ -568,6 +574,7 @@ pub fn check_legacy_runtime_sqlite(root: &Path) -> Option<String> {
 
 /// Exports accounts and settings without sensitive credentials/cookies.
 /// Whitelists only known safe fields for transfer; never exports extra/nested unknown fields.
+#[allow(dead_code)]
 pub fn export_config_in(root: &Path) -> Result<ExportData, String> {
     let accounts = list_in(root)?;
     let settings = settings_in(root)?;
@@ -615,6 +622,7 @@ pub fn export_config_in(root: &Path) -> Result<ExportData, String> {
 /// - Merges by stable ID / name (NEVER deletes or replaces existing accounts).
 /// - Preserves existing unknown metadata in storage.
 /// - Accepts original Argon name-based export schema and preferredAccountName.
+#[allow(dead_code)]
 pub fn import_config_in(root: &Path, data: &ExportData) -> Result<(), String> {
     // 1. Validation pass: validate all incoming settings and accounts BEFORE writing anything
     if data.settings.max_concurrent_requests < 1 || data.settings.max_concurrent_requests > 20 {
@@ -728,42 +736,52 @@ pub fn list() -> Result<Vec<Account>, String> {
     list_in(&crate::providers::gemini_web::dir())
 }
 
+#[allow(dead_code)]
 pub fn save(accounts: &[Account]) -> Result<(), String> {
     save_in(&crate::providers::gemini_web::dir(), accounts)
 }
 
+#[allow(dead_code)]
 pub fn cookie(id: &str) -> Result<String, String> {
     cookie_in(&crate::providers::gemini_web::dir(), id)
 }
 
+#[allow(dead_code)]
 pub fn save_cookie(id: &str, value: &str) -> Result<(), String> {
     save_cookie_in(&crate::providers::gemini_web::dir(), id, value)
 }
 
+#[allow(dead_code)]
 pub fn delete_account(id: &str) -> Result<(), String> {
     delete_account_in(&crate::providers::gemini_web::dir(), id)
 }
 
+#[allow(dead_code)]
 pub fn settings() -> Result<Settings, String> {
     settings_in(&crate::providers::gemini_web::dir())
 }
 
+#[allow(dead_code)]
 pub fn save_settings(s: &Settings) -> Result<(), String> {
     save_settings_in(&crate::providers::gemini_web::dir(), s)
 }
 
+#[allow(dead_code)]
 pub fn export_config() -> Result<ExportData, String> {
     export_config_in(&crate::providers::gemini_web::dir())
 }
 
+#[allow(dead_code)]
 pub fn import_config(data: &ExportData) -> Result<(), String> {
     import_config_in(&crate::providers::gemini_web::dir(), data)
 }
 
+#[allow(dead_code)]
 pub fn commit_login(id: &str, cookie: &str, relative_profile: &str) -> Result<(), String> {
     commit_login_in(&crate::providers::gemini_web::dir(), id, cookie, relative_profile)
 }
 
+#[allow(dead_code)]
 pub fn save_cookie_if_current(id: &str, expected: &str, updated: &str) -> Result<bool, String> {
     save_cookie_if_current_in(&crate::providers::gemini_web::dir(), id, expected, updated)
 }

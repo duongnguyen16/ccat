@@ -19,8 +19,8 @@ const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_FILES: usize = 4096;
 
 fn root() -> Result<PathBuf, String> {
-    if crate::remote::attached().is_some() {
-        return Err("Switch to This PC before backing up or restoring.".into());
+    if let Some(dir) = std::env::var_os("CCAT_ROOT") {
+        return Ok(PathBuf::from(dir));
     }
     Ok(crate::config_path().with_file_name(""))
 }
@@ -101,10 +101,7 @@ fn safe_name(s: &str) -> bool {
 }
 
 fn allowed(name: &str) -> bool {
-    if matches!(
-        name,
-        "config.json" | "machines.json" | "agent-token" | "chatgpt/host-id"
-    ) {
+    if matches!(name, "config.json" | "chatgpt/host-id") {
         return true;
     }
     if let Some(n) = name.strip_prefix("profiles/") {
@@ -160,15 +157,10 @@ fn collect(root: &Path) -> Result<Backup, String> {
         version: 1,
         files: BTreeMap::new(),
     };
-    let mut names: Vec<String> = [
-        "config.json",
-        "machines.json",
-        "agent-token",
-        "chatgpt/host-id",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+    let mut names: Vec<String> = ["config.json", "chatgpt/host-id"]
+        .into_iter()
+        .map(String::from)
+        .collect();
     for folder in ["profiles", "chatgpt", "kiro"] {
         let dir = target(root, folder)?;
         let entries = match fs::read_dir(&dir) {
@@ -211,11 +203,11 @@ fn collect(root: &Path) -> Result<Backup, String> {
     Ok(backup)
 }
 
-/// Old backups may contain Gemini files; ignore them without reading cookies or validating browser paths.
+/// Old backups may contain Gemini or cloud-machine files; ignore them without validating removed state.
 fn exclude_web(backup: &mut Backup) -> Result<(), String> {
-    backup
-        .files
-        .retain(|name, _| !name.starts_with("gemini_web/"));
+    backup.files.retain(|name, _| {
+        !name.starts_with("gemini_web/") && name != "machines.json" && name != "agent-token"
+    });
     if let Some(text) = backup.files.get_mut("config.json") {
         let mut config: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("Invalid config.json: {e}"))?;
@@ -272,8 +264,10 @@ fn validate(b: &Backup) -> Result<(), String> {
                 }
                 for p in cfg.providers {
                     for a in p.chatgpt_accounts {
-                        if !safe_name(&format!("{}.json", a.key)) {
-                            return Err("Unsafe ChatGPT account key.".into());
+                        for k in [&a.key, &a.codex_key, &a.official_key] {
+                            if !k.is_empty() && !safe_name(&format!("{k}.json")) {
+                                return Err("Unsafe ChatGPT account key.".into());
+                            }
                         }
                     }
                 }
@@ -281,9 +275,6 @@ fn validate(b: &Backup) -> Result<(), String> {
                 let _: [crate::Route; 4] =
                     serde_json::from_value(value.get("tiers").cloned().ok_or("Missing tiers")?)
                         .map_err(|e| e.to_string())?;
-            } else if name == "machines.json" {
-                let _: Vec<crate::remote::Machine> =
-                    serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
             } else if !value.is_object() {
                 return Err("Expected a JSON object.".into());
             }
@@ -431,7 +422,7 @@ mod tests {
         put(&src, "gemini_web/profiles/one/secret", "browser-data");
         put(&dst, "profiles/Keep.json", r#"{"tiers":[{},{},{},{}]}"#);
         let mut backup = collect(&src).unwrap();
-        assert_eq!(backup.files.len(), 6);
+        assert_eq!(backup.files.len(), 4);
         assert!(backup
             .files
             .keys()
@@ -447,7 +438,7 @@ mod tests {
             "must-not-import".into(),
         );
         let text = serde_json::to_string(&backup).unwrap();
-        assert_eq!(restore(&dst, parse(&text).unwrap()).unwrap(), 6);
+        assert_eq!(restore(&dst, parse(&text).unwrap()).unwrap(), 4);
         let restored: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(dst.join("config.json")).unwrap()).unwrap();
         assert_eq!(restored["bypass"], true);

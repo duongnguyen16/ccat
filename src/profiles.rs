@@ -410,7 +410,7 @@ impl Bar {
             ui.add_space(6.0);
             match &dialog {
                 Dialog::Duplicate | Dialog::Rename => {
-                    let te = ui.add(TextEdit::singleline(&mut self.text).hint_text("Name").desired_width(f32::INFINITY));
+                    let te = ui.add(TextEdit::singleline(&mut self.text).margin(crate::INPUT_PADDING).hint_text("Name").desired_width(f32::INFINITY));
                     if self.focus {
                         te.request_focus();
                         self.focus = false;

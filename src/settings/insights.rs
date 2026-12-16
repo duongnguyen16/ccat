@@ -2,6 +2,7 @@
 //! tail is read into memory once and then only what is appended (`Log`); the pages filter and add that up
 //! (`analyse`, `history`, both plain functions of the loaded calls and a query, so they can be tested without a window).
 
+use crate::settings::type_scale as ty;
 use super::{button, group, heading, select};
 use crate::usage::{self, Bars, Call, Pricing};
 use eframe::egui::{self, vec2, Align, Align2, Color32, FontId, Layout, RichText, Sense, TextEdit};
@@ -485,7 +486,7 @@ fn header(ui: &mut egui::Ui, cols: &[Col]) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     for (c, (x0, x1)) in cols.iter().zip(spans(rect.width(), cols)) {
         let (at, align) = if c.right { (rect.left() + x1, Align2::RIGHT_CENTER) } else { (rect.left() + x0, Align2::LEFT_CENTER) };
-        ui.painter().text(egui::pos2(at, rect.center().y), align, c.name, FontId::proportional(11.5), p.subtle);
+        ui.painter().text(egui::pos2(at, rect.center().y), align, c.name, FontId::proportional(ty::CAPTION), p.subtle);
     }
     ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0, p.hsep));
 }
@@ -505,7 +506,7 @@ fn table_row(ui: &mut egui::Ui, cols: &[Col], cells: &[String], chip: Option<Col
         let cell = egui::Rect::from_min_max(egui::pos2(rect.left() + x0 + lead, rect.top()), egui::pos2(rect.left() + x1, rect.bottom()));
         let (at, align) = if c.right { (cell.right_center(), Align2::RIGHT_CENTER) } else { (cell.left_center(), Align2::LEFT_CENTER) };
         let color = if c.quiet || text == "—" { p.muted } else { p.fg };
-        ui.painter().with_clip_rect(cell).text(at, align, text, FontId::proportional(12.5), color);
+        ui.painter().with_clip_rect(cell).text(at, align, text, FontId::proportional(ty::DETAIL), color);
     }
     if let Some(color) = chip {
         ui.painter().rect_filled(egui::Rect::from_center_size(egui::pos2(rect.left() + 4.0, rect.center().y), vec2(8.0, 8.0)), 2.0, color);
@@ -522,18 +523,18 @@ fn stats(ui: &mut egui::Ui, tiles: &[(String, &str)]) {
         let x = rect.left() + i as f32 * (w + COL_GAP);
         let cell = egui::Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, rect.height()));
         let pt = ui.painter().with_clip_rect(cell);
-        pt.text(cell.left_top(), Align2::LEFT_TOP, v, FontId::proportional(20.0), p.fg);
-        pt.text(cell.left_top() + vec2(0.0, 29.0), Align2::LEFT_TOP, caption, FontId::proportional(11.5), p.subtle);
+        pt.text(cell.left_top(), Align2::LEFT_TOP, v, FontId::proportional(ty::METRIC), p.fg);
+        pt.text(cell.left_top() + vec2(0.0, 29.0), Align2::LEFT_TOP, caption, FontId::proportional(ty::CAPTION), p.subtle);
     }
 }
 
 fn empty_note(ui: &mut egui::Ui, title: &str, hint: &str) {
     let p = crate::pal(ui);
     ui.add_space(6.0);
-    ui.label(RichText::new(title).size(14.5).color(p.fg));
+    ui.label(RichText::new(title).size(ty::SECTION).color(p.fg));
     ui.add_space(3.0);
     if !hint.is_empty() {
-        ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(p.subtle)).wrap());
+        ui.add(egui::Label::new(RichText::new(hint).size(ty::DETAIL).color(p.subtle)).wrap());
     }
 }
 
@@ -594,6 +595,11 @@ impl Insights {
         }
     }
 
+    pub(super) fn calls(&mut self) -> &[Call] {
+        self.log.poll();
+        &self.log.calls
+    }
+
     pub(super) fn analytics(&mut self, ui: &mut egui::Ui) {
         self.log.poll();
         heading(ui, "Analytics");
@@ -625,7 +631,7 @@ impl Insights {
                 toolbar(
                     ui,
                     |ui| {
-                        ui.label(RichText::new("Group by").size(13.0).color(p.muted));
+                        ui.label(RichText::new("Group by").size(ty::DETAIL).color(p.muted));
                         ui.add_space(4.0);
                         usage::segmented_lg(ui, &mut q.group, &[(Group::Model, "Model"), (Group::Provider, "Provider"), (Group::Tier, "Tier"), (Group::Day, "Day")]);
                     },
@@ -665,7 +671,7 @@ impl Insights {
         }
         group(ui, |ui, g| {
             g.item(ui, |ui| {
-                ui.label(RichText::new(format!("{} per {}", metric.name(), if a.hourly { "hour" } else if a.step > 1 { "period" } else { "day" })).size(14.0).color(p.fg));
+                ui.label(RichText::new(format!("{} per {}", metric.name(), if a.hourly { "hour" } else if a.step > 1 { "period" } else { "day" })).size(ty::BODY).color(p.fg));
                 ui.add_space(8.0);
                 let label = |b: usize| a.label(b);
                 let title = |b: usize| a.title(b);
@@ -731,7 +737,7 @@ impl Insights {
                 if a.rows.len() > 10 {
                     let text = if more { "Show fewer".to_string() } else { format!("Show {} more", a.rows.len() - 10) };
                     ui.add_space(4.0);
-                    if ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.subtle)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if ui.add(egui::Label::new(RichText::new(text).size(ty::CAPTION).color(p.subtle)).sense(Sense::click())).clicked() {
                         more = !more;
                     }
                 }
@@ -752,7 +758,7 @@ impl Insights {
         let before = q.clone();
         group(ui, |ui, g| {
             g.item(ui, |ui| {
-                ui.add(TextEdit::singleline(&mut q.text).hint_text("Search model, provider, tier, account").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 6)));
+                ui.add(TextEdit::singleline(&mut q.text).margin(crate::INPUT_PADDING).hint_text("Search model, provider, tier, account").desired_width(f32::INFINITY));
             });
             g.item(ui, |ui| {
                 toolbar(
@@ -826,7 +832,7 @@ impl Insights {
                         _ => if c.acct.is_empty() { "—".into() } else { c.acct.clone() },
                     }).collect();
                     let shown = open == Some((i, c.t));
-                    if table_row(ui, &layout, &cells, None, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if table_row(ui, &layout, &cells, None, Sense::click()).clicked() {
                         open = if shown { None } else { Some((i, c.t)) };
                     }
                     if shown {
@@ -849,7 +855,7 @@ impl Insights {
                             usage::fmt_tokens(t.cache_read as f64),
                             usage::fmt_cost(t.cost),
                         );
-                        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.subtle)).truncate());
+                        ui.add(egui::Label::new(RichText::new(text).size(ty::CAPTION).color(p.subtle)).truncate());
                     },
                     |ui| {
                         if rows.len() > limit && button(ui, &format!("Load {} more", PAGE.min(rows.len() - limit))).clicked() {
@@ -883,7 +889,7 @@ fn details(ui: &mut egui::Ui, c: &Call) {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 3.0;
         let line = |ui: &mut egui::Ui, text: String| {
-            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.muted)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).size(ty::CAPTION).color(p.muted)).wrap());
         };
         line(ui, format!("{} · {} · tier {} · account {} · stopped: {}", c.model, crate::providers::label(&c.provider), or(&c.tier), or(&c.acct), or(&c.stop.replace('_', " "))));
         line(ui, format!(

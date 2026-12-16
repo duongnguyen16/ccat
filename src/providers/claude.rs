@@ -37,7 +37,7 @@ pub(crate) fn fetch_claude_models() -> Result<Vec<String>, String> {
         .as_object()
         .ok_or("models.dev has no anthropic models")?
         .iter()
-        .filter(|(id, _)| id.starts_with("claude-"))
+        .filter(|(id, _)| id.starts_with("claude-") && !crate::common::is_disabled_model(id))
         .map(|(id, m)| (id.as_str(), m["release_date"].as_str().unwrap_or("")))
         .collect();
     models.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
@@ -125,6 +125,71 @@ pub(crate) fn fetch_claude(token: &str) -> Result<Vec<Bar>, (String, u64)> {
     }
 }
 
+/// Sends a minimal 1-token Haiku prompt via the official `claude` CLI (stripping ccat proxy env vars)
+/// to start Claude's 5-hour session window safely without racing `.credentials.json` OAuth refreshes.
+pub(crate) fn ping_claude() -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let spawn_one = |prog: &str| {
+        let mut c = Command::new(prog);
+        for (k, _) in std::env::vars_os() {
+            let up = k.to_string_lossy().to_ascii_uppercase();
+            if (up.starts_with("ANTHROPIC") || up.starts_with("CLAUDE")) && up != "CLAUDE_CONFIG_DIR" {
+                c.env_remove(&k);
+            }
+        }
+        c.args([
+            "-p",
+            "1",
+            "--model",
+            "haiku",
+            "--no-session-persistence",
+            "--tools",
+            "",
+            "--system-prompt",
+            "Reply 1",
+            "--setting-sources",
+            "",
+            "--effort",
+            "low",
+        ]);
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+        c.spawn()
+    };
+
+    let mut child = spawn_one("claude")
+        .or_else(|_| spawn_one("claude.cmd"))
+        .map_err(|e| format!("Could not launch claude CLI: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(35);
+    loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => {
+                let out = child.wait_with_output().map_err(|e| e.to_string())?;
+                if status.success() {
+                    return Ok(());
+                }
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let out_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let detail = if !err.is_empty() { err } else { out_s };
+                return Err(if detail.is_empty() {
+                    format!("claude exited with {status}")
+                } else {
+                    detail.chars().take(240).collect()
+                });
+            }
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Timed out waiting for claude CLI warm-up.".into());
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- settings page
 
 /// Settings → Claude: Claude Code's own login can't be turned off, only offered (or not) as a choice; under it the
@@ -148,7 +213,7 @@ pub(crate) fn page(ui: &mut eframe::egui::Ui, cfg: &mut crate::Config, feed: &cr
     crate::settings::group(ui, |ui, g| {
         feed.analytics(ui, g, "Claude");
         if !u.plan.is_empty() || !u.claude.bars.is_empty() || !u.claude.error.is_empty() {
-            g.item(ui, |ui| feed.limits(ui, 0, &u.plan, &crate::usage::tidy(&u.claude.bars, cfg.show_fable), u.claude.fetched, &u.claude.error));
+            g.item(ui, |ui| feed.limits(ui, 0, &u.plan, &crate::usage::tidy(&u.claude.bars, cfg.show_fable), u.claude.fetched, &u.claude.error, false));
         }
     });
 }
